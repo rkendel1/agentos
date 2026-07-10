@@ -57,6 +57,12 @@ CREATE TABLE IF NOT EXISTS agent_os_sessions (
 	agent_info TEXT,
 	created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS agent_os_session_launch (
+	session_id TEXT PRIMARY KEY,
+	cwd TEXT NOT NULL,
+	env TEXT NOT NULL,
+	FOREIGN KEY (session_id) REFERENCES agent_os_sessions(session_id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS agent_os_session_events (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	session_id TEXT NOT NULL,

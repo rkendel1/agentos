@@ -2253,6 +2253,49 @@ importers:
         specifier: ^5.7.2
         version: 5.9.3
 
+  experiments/gigacode:
+    dependencies:
+      '@agentos-software/claude-code':
+        specifier: workspace:*
+        version: link:../../registry/agent/claude
+      '@agentos-software/codex':
+        specifier: workspace:*
+        version: link:../../registry/agent/codex
+      '@agentos-software/opencode':
+        specifier: workspace:*
+        version: link:../../registry/agent/opencode
+      '@agentos-software/pi':
+        specifier: workspace:*
+        version: link:../../registry/agent/pi
+      '@rivet-dev/agentos':
+        specifier: workspace:*
+        version: link:../../packages/agentos
+      opencode-ai:
+        specifier: 1.17.18
+        version: 1.17.18
+      pino:
+        specifier: 9.14.0
+        version: 9.14.0
+      tsx:
+        specifier: ^4.19.0
+        version: 4.21.0
+    devDependencies:
+      '@copilotkit/llmock':
+        specifier: ^1.6.0
+        version: 1.6.0
+      '@opencode-ai/sdk':
+        specifier: ^1.1.21
+        version: 1.17.18
+      '@types/node':
+        specifier: ^22.19.15
+        version: 22.19.15
+      typescript:
+        specifier: ^5.9.2
+        version: 5.9.3
+      vitest:
+        specifier: ^2.1.8
+        version: 2.1.9(@types/node@22.19.15)
+
   packages/agentos:
     dependencies:
       '@agentos-software/common':
@@ -4947,6 +4990,9 @@ packages:
   '@oclif/core@4.11.14':
     resolution: {integrity: sha512-cZ5Ktd+rT0PO+o7KBH4vRFTgg+xMLf8F41WK39p8MkXEViZA/Qqe+4lzZT6102zgUxMORET1HtF9t5w8CB3tnQ==}
     engines: {node: '>=18.0.0'}
+
+  '@opencode-ai/sdk@1.17.18':
+    resolution: {integrity: sha512-c/C9PhY8PrbcxDY+JIYtOZsrmMD0KzoVvxq+RGUrZ6LQp57SuVBbT4lfwA2G8Se5RNC1N5JtYjiuaXeECnF2SQ==}
 
   '@opentelemetry/api@1.9.0':
     resolution: {integrity: sha512-3giAOQvZiH5F9bMlMiv8+GSPMeqg0dbaeo58/0SlA9sxSqZhnUtxzX9/2FzyhS9sWQf5S0GJE0AKBrFqjpeYcg==}
@@ -7644,6 +7690,72 @@ packages:
 
   openapi3-ts@4.6.0:
     resolution: {integrity: sha512-a4sfn6L2sIShhtzJqmjGrARvxAW/3F2BJDdyRVvNF9VhAsZSh5hSyI3a9TNvmzBxXmq66nY5LNT5bQcBxYAZZg==}
+
+  opencode-ai@1.17.18:
+    resolution: {integrity: sha512-gpCE5X3dwvYam2ba9r3mw+FTPBTDlmKkguiOoYF1nv9MVA3sDIXje3tPQ+EMNxYkWD43FN3+eVC1GW6tRO9Aiw==}
+    cpu: [arm64, x64]
+    os: [darwin, linux, win32]
+    hasBin: true
+
+  opencode-darwin-arm64@1.17.18:
+    resolution: {integrity: sha512-wcnsPXxNnIggdva8rQ2KAWi17GdyDL4joAT+M/+UqkRFXhTBgfScWiWyCAGpZitDlpxd0K5W79NPjal54A8aiw==}
+    cpu: [arm64]
+    os: [darwin]
+
+  opencode-darwin-x64-baseline@1.17.18:
+    resolution: {integrity: sha512-kkUWjHQBtYtbtoAxV7N8srXpAdWu7ajynnrUQ/raHhJc2HnsR3Ud6/Ms60YSpNWOuCZ/WgtISpXkg12E7opvcA==}
+    cpu: [x64]
+    os: [darwin]
+
+  opencode-darwin-x64@1.17.18:
+    resolution: {integrity: sha512-WwTwf6pCMkJ4ed3l6mLn2+eVz+Yli+5ijine0Hx7r+LVUYv9Odo46lHO4ZLd2m/dbnnDcX5xHNklasBNfCkBEQ==}
+    cpu: [x64]
+    os: [darwin]
+
+  opencode-linux-arm64-musl@1.17.18:
+    resolution: {integrity: sha512-KW+77OknysG0gkD8tRzIcFKuv2mJR3jDtEQcCOhXmkAEWv7rEIqaDehWDa35F7AKjNJnJ4f6P7dDLMDJeQztHg==}
+    cpu: [arm64]
+    os: [linux]
+
+  opencode-linux-arm64@1.17.18:
+    resolution: {integrity: sha512-VrTs+uQndp+B442Bfxf1a7BX9599gARjQCJ+MVCkcxl4Dr4gbBw7EfjKgGvhCqKUN5Hv2I7hUG/EZ1Ix3T6xrw==}
+    cpu: [arm64]
+    os: [linux]
+
+  opencode-linux-x64-baseline-musl@1.17.18:
+    resolution: {integrity: sha512-e4/FLdohz2euPXsziktv7mKrYLO01R4n7bwMvhAcPDaYc9zCagHUoALZVYm0BXtVB6YikaIfnHsbAIAgNlC37w==}
+    cpu: [x64]
+    os: [linux]
+
+  opencode-linux-x64-baseline@1.17.18:
+    resolution: {integrity: sha512-ZHgobRKdHocQJSAzrz/ekKBjN1cScB+u07Zgr5Hzks2zm+ZyuN5zvx/NOKM7ImPEy3TQ0+swXvtoYKCOE4Tpbw==}
+    cpu: [x64]
+    os: [linux]
+
+  opencode-linux-x64-musl@1.17.18:
+    resolution: {integrity: sha512-3pWmNMZ08vsOVnQcOydqnE66NTZjqMZllcX6M9w+nCbQ2Edi6xWL1NMiW9MFvjyJMuOxTqzif6RvpIcK3CZHxw==}
+    cpu: [x64]
+    os: [linux]
+
+  opencode-linux-x64@1.17.18:
+    resolution: {integrity: sha512-8BmT22yp7pCXXu/HvAMaJsNNd6xhmlUrGs5YZSfU0neZfkSZg+Dkf9IGsuOugOtL0x2erDg2/6rRBpcJAGmTrA==}
+    cpu: [x64]
+    os: [linux]
+
+  opencode-windows-arm64@1.17.18:
+    resolution: {integrity: sha512-5vtCGvt3k1RbhiB31Sg4Q0H1Qy+npFMD1y4N3fhx8X+Dyrzfly7SPQNQPtSt8nDluRhcCB0oFl9suDew2q2YOg==}
+    cpu: [arm64]
+    os: [win32]
+
+  opencode-windows-x64-baseline@1.17.18:
+    resolution: {integrity: sha512-pt9ga2UcoTUo6+/rFvZZ+KOxHXkVMHPqBi3tVjI/B96icAGtpXNPDznK+HuahBFKKMr9y8pwu17yd94Vn+gMMg==}
+    cpu: [x64]
+    os: [win32]
+
+  opencode-windows-x64@1.17.18:
+    resolution: {integrity: sha512-6i17BI5tmQvopBm6lwerPu2I7p2BYneX7XDlHYeVCy9+INL0T8sD8Ww+Lobqs76E8kepwP1NVqEFzs5DkLYVJw==}
+    cpu: [x64]
+    os: [win32]
 
   os-browserify@0.3.0:
     resolution: {integrity: sha512-gjcpUc3clBf9+210TRaDWbf+rZZZEshZ+DlXMRCeAjp0xhTrnQsKHypIy1J3d5hKdUzj69t708EHtU8P6bUn0A==}
@@ -10711,6 +10823,10 @@ snapshots:
       wordwrap: 1.0.0
       wrap-ansi: 7.0.0
 
+  '@opencode-ai/sdk@1.17.18':
+    dependencies:
+      cross-spawn: 7.0.6
+
   '@opentelemetry/api@1.9.0': {}
 
   '@oven/bun-darwin-aarch64@1.3.11':
@@ -13643,6 +13759,57 @@ snapshots:
   openapi3-ts@4.6.0:
     dependencies:
       yaml: 2.9.0
+
+  opencode-ai@1.17.18:
+    optionalDependencies:
+      opencode-darwin-arm64: 1.17.18
+      opencode-darwin-x64: 1.17.18
+      opencode-darwin-x64-baseline: 1.17.18
+      opencode-linux-arm64: 1.17.18
+      opencode-linux-arm64-musl: 1.17.18
+      opencode-linux-x64: 1.17.18
+      opencode-linux-x64-baseline: 1.17.18
+      opencode-linux-x64-baseline-musl: 1.17.18
+      opencode-linux-x64-musl: 1.17.18
+      opencode-windows-arm64: 1.17.18
+      opencode-windows-x64: 1.17.18
+      opencode-windows-x64-baseline: 1.17.18
+
+  opencode-darwin-arm64@1.17.18:
+    optional: true
+
+  opencode-darwin-x64-baseline@1.17.18:
+    optional: true
+
+  opencode-darwin-x64@1.17.18:
+    optional: true
+
+  opencode-linux-arm64-musl@1.17.18:
+    optional: true
+
+  opencode-linux-arm64@1.17.18:
+    optional: true
+
+  opencode-linux-x64-baseline-musl@1.17.18:
+    optional: true
+
+  opencode-linux-x64-baseline@1.17.18:
+    optional: true
+
+  opencode-linux-x64-musl@1.17.18:
+    optional: true
+
+  opencode-linux-x64@1.17.18:
+    optional: true
+
+  opencode-windows-arm64@1.17.18:
+    optional: true
+
+  opencode-windows-x64-baseline@1.17.18:
+    optional: true
+
+  opencode-windows-x64@1.17.18:
+    optional: true
 
   os-browserify@0.3.0: {}
 

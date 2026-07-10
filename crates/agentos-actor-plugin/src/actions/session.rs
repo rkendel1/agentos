@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::host_ctx::HostCtx;
 use agentos_client::{
     AgentExitEvent, AgentOs, CreateSessionOptions, JsonRpcResponse, PermissionReply,
+    ResumeSessionOptions,
 };
 use anyhow::{anyhow, Result};
 use futures::StreamExt;
@@ -370,6 +371,11 @@ pub async fn create_session(
         additional_instructions: dto.additional_instructions,
         ..CreateSessionOptions::default()
     };
+    let resume_cwd = options
+        .cwd
+        .clone()
+        .unwrap_or_else(|| "/workspace".to_owned());
+    let resume_env = serde_json::to_string(&options.env)?;
     let session_id = vm.create_session(agent_type, options).await?.session_id;
     // Persist session metadata so the set of sessions survives sleep/wake. Capture the REAL
     // agent capabilities + info (not a `"{}"` placeholder) so the resume path can capability-gate
@@ -394,6 +400,13 @@ pub async fn create_session(
             agent_info.map(JsonValue::String).unwrap_or(JsonValue::Null),
             json!(now_ms()),
         ],
+    )
+    .await?;
+    run_stmt(
+        ctx,
+        "INSERT OR REPLACE INTO agent_os_session_launch (session_id, cwd, env) \
+		 VALUES (?, ?, ?)",
+        &[json!(session_id), json!(resume_cwd), json!(resume_env)],
     )
     .await?;
     // At create time `external == live`; capture every `session/update` for this
@@ -512,6 +525,12 @@ pub async fn close_session(
     .await?;
     run_stmt(
         ctx,
+        "DELETE FROM agent_os_session_launch WHERE session_id = ?",
+        &[json!(session_id)],
+    )
+    .await?;
+    run_stmt(
+        ctx,
         "DELETE FROM agent_os_sessions WHERE session_id = ?",
         &[json!(session_id)],
     )
@@ -614,15 +633,18 @@ async fn session_is_persisted(ctx: &HostCtx, external_session_id: &str) -> Resul
     Ok(!rows.is_empty())
 }
 
-/// Read the persisted `(agent_type, capabilities)` for a session from the
-/// registry, returning the parsed capabilities JSON (`{}` if absent/unparsable).
+/// Read the persisted agent and launch configuration for a session. Sessions
+/// created before launch persistence was added fall back to the client defaults.
 async fn read_session_registry(
     ctx: &HostCtx,
     external_session_id: &str,
-) -> Result<(String, JsonValue)> {
+) -> Result<(String, JsonValue, Option<String>, BTreeMap<String, String>)> {
     let rows = query_rows(
         ctx,
-        "SELECT agent_type, capabilities FROM agent_os_sessions WHERE session_id = ? LIMIT 1",
+        "SELECT s.agent_type, s.capabilities, l.cwd, l.env \
+		 FROM agent_os_sessions s \
+		 LEFT JOIN agent_os_session_launch l ON l.session_id = s.session_id \
+		 WHERE s.session_id = ? LIMIT 1",
         &[json!(external_session_id)],
     )
     .await?;
@@ -640,7 +662,16 @@ async fn read_session_registry(
         .and_then(|v| v.as_str())
         .and_then(|raw| serde_json::from_str::<JsonValue>(raw).ok())
         .unwrap_or_else(|| json!({}));
-    Ok((agent_type, capabilities))
+    let cwd = row
+        .get("cwd")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned);
+    let env = row
+        .get("env")
+        .and_then(|value| value.as_str())
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(raw).ok())
+        .unwrap_or_default();
+    Ok((agent_type, capabilities, cwd, env))
 }
 
 /// Resume a persisted-but-not-live session in the freshly recreated VM
@@ -661,7 +692,8 @@ pub async fn resume_session(
     vars: &mut Vars,
     external_session_id: &str,
 ) -> Result<()> {
-    let (agent_type, _capabilities) = read_session_registry(ctx, external_session_id).await?;
+    let (agent_type, _capabilities, cwd, env) =
+        read_session_registry(ctx, external_session_id).await?;
 
     // Disposable on-demand render of the canonical event log; handed to the
     // sidecar so a fallback agent can read prior context with its file tools.
@@ -672,28 +704,28 @@ pub async fn resume_session(
     // (spec §6); it returns the live session id (== external for the native tier,
     // a new id for the `session/new` fallback). The actor records the remap.
     //
-    // TODO(session-resume): the `agentos_client::AgentOs::resume_session` method
-    // is being implemented in parallel against the same spec §6 contract and is
-    // not present in the pinned client yet. Once it lands, replace the error
-    // below with the real call + remap:
-    //
-    //     let live_session_id = vm
-    //         .resume_session(external_session_id, &agent_type, Some(&transcript_path))
-    //         .await?
-    //         .session_id;
-    //     // The remap lives SOLELY in the actor (spec §3): record external -> live
-    //     // and capture the live session's events under the stable external id.
-    //     vars.live_sessions
-    //         .insert(external_session_id.to_owned(), live_session_id.clone());
-    //     spawn_event_capture(ctx, vm, vars, external_session_id, &live_session_id);
-    //     return Ok(());
-    let _ = (&agent_type, vm, vars);
-    Err(anyhow!(
-        "resume_session: client `resume_session` not yet available \
-		 (transcript reconstructed at {transcript_path}); blocked on the \
-		 parallel sidecar/client implementation of the spec §6 \
-		 AcpResumeSessionRequest contract"
-    ))
+    let resumed = vm
+        .resume_session(
+            external_session_id,
+            &agent_type,
+            ResumeSessionOptions {
+                transcript_path: Some(transcript_path),
+                cwd,
+                env,
+            },
+        )
+        .await?;
+    let live_session_id = resumed.session_id;
+
+    // The remap lives solely in the actor (spec §3). All live event sources are
+    // reattached to the new live id while retaining the stable external id seen
+    // by RivetKit clients and durable storage.
+    vars.live_sessions
+        .insert(external_session_id.to_owned(), live_session_id.clone());
+    spawn_event_capture(ctx, vm, vars, external_session_id, &live_session_id);
+    spawn_permission_pump(ctx, vm, vars, external_session_id, &live_session_id);
+    spawn_exit_capture(ctx, vm, vars, external_session_id, &live_session_id);
+    Ok(())
 }
 
 #[cfg(test)]

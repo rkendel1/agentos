@@ -87,6 +87,26 @@ export type NativeAgentOsOptions = Pick<
 	sidecar?: { kind: "shared"; pool?: string };
 };
 
+/**
+ * VM options that may be supplied per actor through RivetKit's durable actor
+ * creation input. Software and sidecar selection remain definition-wide.
+ */
+export type AgentOsActorCreateOptions = Pick<
+	NativeAgentOsOptions,
+	| "loopbackExemptPorts"
+	| "allowedNodeBuiltins"
+	| "rootFilesystem"
+	| "additionalInstructions"
+	| "permissions"
+	| "limits"
+> & {
+	mounts?: NativeMountConfig[];
+};
+
+export interface AgentOsActorCreateInput {
+	options?: AgentOsActorCreateOptions;
+}
+
 type AgentOsActorContext<TConnParams> = ActorContext<
 	AgentOsActorState,
 	TConnParams,
@@ -122,14 +142,14 @@ interface AgentOsActorConfigCallbacks<TConnParams> {
 export type AgentOsActorConfig<TConnParams = undefined> = Omit<
 	z.infer<typeof agentOsActorConfigSchema>,
 	"options" | "onBeforeConnect" | "onSessionEvent" | "onPermissionRequest"
-> &
-	{ options?: NativeAgentOsOptions } &
-	AgentOsActorConfigCallbacks<TConnParams>;
+> & {
+	options?: NativeAgentOsOptions;
+} & AgentOsActorConfigCallbacks<TConnParams>;
 
 // Input config (what users pass in before Zod transforms).
 export type AgentOsActorConfigInput<TConnParams = undefined> = Omit<
 	z.input<typeof agentOsActorConfigSchema>,
 	"options" | "onBeforeConnect" | "onSessionEvent" | "onPermissionRequest"
-> &
-	{ options?: NativeAgentOsOptions } &
-	AgentOsActorConfigCallbacks<TConnParams>;
+> & {
+	options?: NativeAgentOsOptions;
+} & AgentOsActorConfigCallbacks<TConnParams>;

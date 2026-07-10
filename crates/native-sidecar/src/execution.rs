@@ -11014,6 +11014,17 @@ fn mount_config_host_backing_path(config: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Whether this host mount participates in host↔guest runtime path inference.
+/// Filesystem access through the mount itself is unaffected. Disable this for
+/// broad mounts such as host `/` at guest `/host`, where treating every host
+/// absolute path as belonging to the mount would rewrite the VM's own paths.
+fn mount_config_runtime_path_mapping(config: &str) -> bool {
+    serde_json::from_str::<Value>(config)
+        .ok()
+        .and_then(|value| value.get("runtimePathMapping").and_then(Value::as_bool))
+        .unwrap_or(true)
+}
+
 fn runtime_guest_writable_host_paths(vm: &VmState) -> Vec<PathBuf> {
     vm.configuration
         .mounts
@@ -11034,17 +11045,18 @@ fn runtime_guest_path_mappings(vm: &VmState) -> Vec<RuntimeGuestPathMapping> {
         .mounts
         .iter()
         .filter_map(|mount| {
-            ((mount.plugin.id == "host_dir") || (mount.plugin.id == "module_access"))
-                .then(|| {
-                    mount_config_host_path(&mount.plugin.config).map(|host_path| {
-                        RuntimeGuestPathMapping {
-                            guest_path: normalize_path(&mount.guest_path),
-                            host_path,
-                            read_only: mount.read_only,
-                        }
-                    })
+            (((mount.plugin.id == "host_dir") || (mount.plugin.id == "module_access"))
+                && mount_config_runtime_path_mapping(&mount.plugin.config))
+            .then(|| {
+                mount_config_host_path(&mount.plugin.config).map(|host_path| {
+                    RuntimeGuestPathMapping {
+                        guest_path: normalize_path(&mount.guest_path),
+                        host_path,
+                        read_only: mount.read_only,
+                    }
                 })
-                .flatten()
+            })
+            .flatten()
         })
         .collect::<Vec<_>>();
     let mut command_root_mappings = vm
@@ -11249,7 +11261,9 @@ fn host_node_modules_root(path: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod runtime_guest_path_mapping_tests {
-    use super::{host_node_modules_root, javascript_sync_rpc_option_bool};
+    use super::{
+        host_node_modules_root, javascript_sync_rpc_option_bool, mount_config_runtime_path_mapping,
+    };
     use serde_json::json;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -11319,6 +11333,16 @@ mod runtime_guest_path_mapping_tests {
             ),
             Some(false)
         );
+    }
+
+    #[test]
+    fn host_mount_can_opt_out_of_runtime_path_inference() {
+        assert!(!mount_config_runtime_path_mapping(
+            &json!({ "hostPath": "/", "runtimePathMapping": false }).to_string()
+        ));
+        assert!(mount_config_runtime_path_mapping(
+            &json!({ "hostPath": "/workspace" }).to_string()
+        ));
     }
 }
 

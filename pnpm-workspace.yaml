@@ -24,6 +24,7 @@ packages:
   - registry/software/*
   - registry/tool/*
   - examples/*
+  - experiments/*
   # Nested example packages (e.g. examples/quickstart/hello-world) so every
   # embeddable example is a workspace member that `turbo check-types` covers.
   - examples/*/*
@@ -49,6 +50,7 @@ onlyBuiltDependencies:
   - cbor-extract
   - esbuild
   - lefthook
+  - opencode-ai
   - sharp
 
 # rivetkit runtime + react bindings. Same-version lockstep with the sidecar;

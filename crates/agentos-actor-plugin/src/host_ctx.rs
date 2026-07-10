@@ -150,6 +150,19 @@ impl HostCtx {
         (self.vtable.sql_is_enabled)(self.ctx()) != 0
     }
 
+    /// Return the durable actor creation input encoded by the Rivet client.
+    /// The host identity envelope and its nested `input` are both CBOR. Missing
+    /// input is valid for actors created without `createWithInput`.
+    pub(crate) fn actor_input(&self) -> Result<Option<Vec<u8>>, String> {
+        let bytes = unsafe { (self.vtable.actor_identity)(self.ctx()).into_vec() };
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let identity: abi::ActorIdentity = ciborium::from_reader(bytes.as_slice())
+            .map_err(|error| format!("decode actor identity: {error}"))?;
+        Ok(identity.input)
+    }
+
     /// Signal actor startup to the host (required: the native-plugin factory is
     /// built with manual startup-ready, so the host's `start()` caller awaits
     /// this before the actor is considered live). `ok = false` reports a fatal

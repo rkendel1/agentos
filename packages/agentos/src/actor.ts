@@ -27,6 +27,7 @@ import {
 import {
 	type AgentOsActorConfig,
 	type AgentOsActorConfigInput,
+	type AgentOsActorCreateInput,
 	agentOsActorConfigSchema,
 	nativeAgentOsOptionsSchema,
 } from "./config.js";
@@ -279,12 +280,15 @@ function buildNativeFactoryBuilder<TConnParams>(
  * That is what gives `createClient<typeof registry>()` a fully-typed handle
  * (e.g. `handle.exec()` returns `ExecResult`, not `unknown`).
  */
-export type AgentOsActorDefinition<TConnParams> = ActorDefinition<
+export type AgentOsActorDefinition<
+	TConnParams,
+	TCreateInput = AgentOsActorCreateInput,
+> = ActorDefinition<
 	AgentOsActorState,
 	TConnParams,
 	undefined,
 	AgentOsActorVars,
-	undefined,
+	TCreateInput,
 	DatabaseProvider<RawAccess>,
 	Record<never, never>,
 	Record<never, never>,
@@ -385,9 +389,12 @@ const AGENTOS_INSPECTOR_CONFIG = {
 	],
 };
 
-export function createAgentOS<TConnParams = undefined>(
+export function createAgentOS<
+	TConnParams = undefined,
+	TCreateInput = AgentOsActorCreateInput,
+>(
 	config: AgentOsActorConfigInput<TConnParams>,
-): AgentOsActorDefinition<TConnParams> {
+): AgentOsActorDefinition<TConnParams, TCreateInput> {
 	const parsed = agentOsActorConfigSchema.parse(
 		config,
 	) as AgentOsActorConfig<TConnParams>;
@@ -411,9 +418,10 @@ export function createAgentOS<TConnParams = undefined>(
 		// rivetkit tabs) so the dashboard renders the agent-os UI. Without this
 		// the shipped tab assets are never surfaced.
 		inspector: AGENTOS_INSPECTOR_CONFIG,
-	} as Parameters<
-		typeof actor
-	>[0]) as unknown as AgentOsActorDefinition<TConnParams>;
+	} as Parameters<typeof actor>[0]) as unknown as AgentOsActorDefinition<
+		TConnParams,
+		TCreateInput
+	>;
 	definition.nativeFactoryBuilder = buildNativeFactoryBuilder(
 		parsed,
 		actorOptions,

@@ -58,6 +58,36 @@ pub(crate) struct AgentOsConfigJson {
     sidecar: Option<SidecarJson>,
 }
 
+/// Sparse options supplied as the actor creation input. These are deliberately
+/// limited to VM options that are safe to vary per actor. Software/package and
+/// sidecar-pool selection remain factory-wide so one native factory cannot be
+/// tricked into loading arbitrary host binaries.
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct AgentOsCreateOptionsJson {
+    #[serde(default)]
+    additional_instructions: Option<String>,
+    #[serde(default)]
+    loopback_exempt_ports: Option<Vec<u16>>,
+    #[serde(default)]
+    allowed_node_builtins: Option<Vec<String>>,
+    #[serde(default)]
+    permissions: Option<Permissions>,
+    #[serde(default)]
+    mounts: Option<Vec<NativeMountJson>>,
+    #[serde(default)]
+    root_filesystem: Option<RootFilesystemConfig>,
+    #[serde(default)]
+    limits: Option<AgentOsLimits>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct AgentOsActorCreateInputJson {
+    #[serde(default)]
+    options: AgentOsCreateOptionsJson,
+}
+
 #[derive(serde::Deserialize, Clone)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct NativeMountJson {
@@ -121,6 +151,45 @@ impl AgentOsConfigJson {
             return Ok(Self::default());
         }
         serde_json::from_str(config_json).context("agent-os config JSON parse error")
+    }
+
+    /// Apply the actor's durable `createWithInput` options to the factory-wide
+    /// defaults. Mounts and loopback exemptions extend the shared defaults;
+    /// scalar/structured fields override them for this actor only.
+    pub(crate) fn with_actor_input(&self, input: Option<&[u8]>) -> Result<Self> {
+        let Some(input) = input else {
+            return Ok(self.clone());
+        };
+        let create: AgentOsActorCreateInputJson =
+            ciborium::from_reader(input).context("decode agent-os actor creation input")?;
+        let options = create.options;
+        let mut merged = self.clone();
+        if let Some(value) = options.additional_instructions {
+            merged.additional_instructions = Some(value);
+        }
+        if let Some(values) = options.loopback_exempt_ports {
+            for value in values {
+                if !merged.loopback_exempt_ports.contains(&value) {
+                    merged.loopback_exempt_ports.push(value);
+                }
+            }
+        }
+        if let Some(value) = options.allowed_node_builtins {
+            merged.allowed_node_builtins = Some(value);
+        }
+        if let Some(value) = options.permissions {
+            merged.permissions = Some(value);
+        }
+        if let Some(values) = options.mounts {
+            merged.mounts.extend(values);
+        }
+        if let Some(value) = options.root_filesystem {
+            merged.root_filesystem = Some(value);
+        }
+        if let Some(value) = options.limits {
+            merged.limits = Some(value);
+        }
+        Ok(merged)
     }
 
     /// Build a fresh [`AgentOsConfig`] (non-`Clone`, so rebuilt per bring-up).
@@ -270,4 +339,61 @@ fn read_package_dir_software_info(dir: &str) -> Option<SoftwareInfoDto> {
         version,
         commands: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cbor(value: serde_json::Value) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&value, &mut bytes).expect("encode actor input");
+        bytes
+    }
+
+    #[test]
+    fn actor_input_extends_factory_mounts_and_overrides_instructions() {
+        let base = AgentOsConfigJson::parse(
+            r#"{
+				"additionalInstructions":"shared",
+				"loopbackExemptPorts":[3000],
+				"mounts":[{
+					"path":"/host",
+					"plugin":{"id":"host_dir","config":{"hostPath":"/"}},
+					"readOnly":false
+				}]
+			}"#,
+        )
+        .expect("parse base config");
+        let input = cbor(serde_json::json!({
+            "options": {
+                "additionalInstructions": "workspace",
+                "loopbackExemptPorts": [3000, 4000],
+                "mounts": [{
+                    "path": "/work",
+                    "plugin": {"id": "host_dir", "config": {"hostPath": "/tmp/work"}},
+                    "readOnly": false
+                }]
+            }
+        }));
+        let merged = base
+            .with_actor_input(Some(&input))
+            .expect("merge actor input");
+        assert_eq!(merged.additional_instructions.as_deref(), Some("workspace"));
+        assert_eq!(merged.loopback_exempt_ports, vec![3000, 4000]);
+        assert_eq!(merged.mounts.len(), 2);
+        assert_eq!(merged.mounts[1].path, "/work");
+    }
+
+    #[test]
+    fn actor_input_rejects_unknown_options() {
+        let input = cbor(serde_json::json!({"options": {"software": []}}));
+        let error = match AgentOsConfigJson::default().with_actor_input(Some(&input)) {
+            Ok(_) => panic!("unknown dynamic option must fail"),
+            Err(error) => error,
+        };
+        assert!(error
+            .to_string()
+            .contains("decode agent-os actor creation input"));
+    }
 }

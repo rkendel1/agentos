@@ -222,6 +222,21 @@ async fn actor_loop(
     pool: String,
     cancel: CancellationToken,
 ) {
+    let actor_input = match host.actor_input() {
+        Ok(input) => input,
+        Err(error) => {
+            host.startup_ready(false, &error);
+            return;
+        }
+    };
+    let config = match config.with_actor_input(actor_input.as_deref()) {
+        Ok(config) => Arc::new(config),
+        Err(error) => {
+            let message = format!("invalid agent-os actor creation input: {error}");
+            host.startup_ready(false, &message);
+            return;
+        }
+    };
     // Ensure the agent-os schema exists before handling events (best-effort;
     // mirrors rivetkit-agent-os run.rs).
     if host.sql_is_enabled() {

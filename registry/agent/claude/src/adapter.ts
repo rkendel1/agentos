@@ -378,7 +378,7 @@ export class ClaudeQuerySession {
 						process.env.CLAUDE_CODE_DISABLE_CWD_PERSIST ?? "1",
 					CLAUDE_CODE_SIMPLE_SHELL_EXEC:
 						process.env.CLAUDE_CODE_SIMPLE_SHELL_EXEC ?? "1",
-					CLAUDE_CODE_SIMPLE: process.env.CLAUDE_CODE_SIMPLE ?? "1",
+					CLAUDE_CODE_SIMPLE: process.env.CLAUDE_CODE_SIMPLE ?? "0",
 					CLAUDE_CODE_NODE_SHELL_WRAPPER:
 						process.env.CLAUDE_CODE_NODE_SHELL_WRAPPER ?? "1",
 					CLAUDE_CODE_SKIP_INITIAL_MESSAGES:
@@ -393,9 +393,8 @@ export class ClaudeQuerySession {
 						process.env.CLAUDE_CODE_TRACE_STARTUP ?? "0",
 					SHELL: process.env.SHELL ?? "/bin/sh",
 				},
-				extraArgs: {
-					bare: null,
-				},
+				extraArgs:
+					process.env.CLAUDE_CODE_BARE === "1" ? { bare: null } : {},
 				includePartialMessages: true,
 				pathToClaudeCodeExecutable,
 				permissionMode: normalizeClaudePermissionMode(mode),
