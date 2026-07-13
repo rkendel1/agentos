@@ -10,8 +10,6 @@ Back a guest path with external storage by adding it to the `mounts` config. Eac
 
 Project a real host directory into the filesystem, Docker-style. The guest sees only the mounted subtree, never the wider host filesystem. Path-escape attempts (symlinks, `..`, path aliasing) are confined to the mount root.
 
-`host_dir` mounts participate in host-to-guest runtime path inference by default. Set `runtimePathMapping: false` in the plugin config when the mount is only a VFS projection and must not rewrite absolute paths passed to a guest runtime. This is necessary for unusually broad mappings such as host `/` mounted at guest `/host`, which would otherwise make every absolute path look host-backed.
-
 Mount an S3 bucket with the built-in `s3` plugin. Pass an optional `prefix` to scope storage to a key path within the bucket, useful for sharing one bucket across multiple agents.
 
 The backend is a block store, not a one-object-per-file mapping: file contents are split into fixed-size chunks (4 MB by default) stored as individual S3 objects, with a separate metadata layer mapping each file to its chunks. This keeps large files, partial reads and writes, and snapshots efficient without rewriting whole objects.

@@ -26,7 +26,7 @@ use crate::persistence::{
 };
 
 /// Options object for `createSession(agentType, options?)`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateSessionOptionsDto {
     #[serde(default)]
@@ -45,6 +45,26 @@ pub struct CreateSessionOptionsDto {
 pub struct PromptResultDto {
     pub response: JsonRpcResponse,
     pub text: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PromptResultEventDto<'a> {
+    request_id: &'a str,
+    result: Option<&'a PromptResultDto>,
+    error: Option<&'a str>,
+}
+
+pub(crate) fn encode_prompt_result_event(
+    request_id: &str,
+    result: Option<&PromptResultDto>,
+    error: Option<&str>,
+) -> Result<Vec<u8>> {
+    super::encode_event_arg(&PromptResultEventDto {
+        request_id,
+        result,
+        error,
+    })
 }
 
 /// One row of `listPersistedSessions`.
@@ -70,6 +90,28 @@ pub struct PersistedSessionEventDto {
     /// The stored ACP JSON-RPC notification, parsed back to JSON.
     pub event: JsonValue,
     pub created_at: f64,
+}
+
+/// Start an ACP session only long enough to inspect its configuration options.
+/// Unlike `create_session`, this does not persist metadata or expose the probe
+/// through `listPersistedSessions`.
+pub async fn probe_agent_config(
+    vm: &AgentOs,
+    agent_type: &str,
+    dto: CreateSessionOptionsDto,
+) -> Result<Vec<agentos_client::SessionConfigOption>> {
+    let options = CreateSessionOptions {
+        cwd: dto.cwd,
+        env: dto.env,
+        skip_os_instructions: dto.skip_os_instructions,
+        additional_instructions: dto.additional_instructions,
+        ..CreateSessionOptions::default()
+    };
+    let session_id = vm.create_session(agent_type, options).await?.session_id;
+    let config_options = vm.get_session_config_options(&session_id);
+    vm.close_session(&session_id)
+        .map_err(|error| anyhow!(error))?;
+    Ok(config_options)
 }
 
 fn now_ms() -> i64 {
@@ -450,13 +492,13 @@ pub(crate) fn encode_agent_crashed_event(
     encode_agent_crashed_event_value(external_session_id, event)
 }
 
-pub async fn send_prompt(
+pub async fn prepare_prompt(
     ctx: &HostCtx,
     vm: &AgentOs,
     vars: &mut Vars,
     session_id: &str,
     text: &str,
-) -> Result<PromptResultDto> {
+) -> Result<String> {
     // Lazy-resume trigger (spec §8): a prompt for a session that is persisted in
     // `agent_os_sessions` but absent from `Vars.live_sessions` means the VM was
     // recreated since the session was last live — resume it before forwarding.
@@ -484,13 +526,52 @@ pub async fn send_prompt(
         tracing::warn!(?error, session_id, "failed to persist user_prompt event");
     }
 
-    // Forward to the live id (== external for native/not-yet-resumed sessions).
-    let live_session_id = vars.live_id(session_id).to_owned();
+    Ok(vars.live_id(session_id).to_owned())
+}
+
+pub async fn send_prepared_prompt(
+    vm: &AgentOs,
+    live_session_id: &str,
+    text: &str,
+) -> Result<PromptResultDto> {
     let result = vm.prompt(&live_session_id, text).await?;
     Ok(PromptResultDto {
         response: result.response,
         text: result.text,
     })
+}
+
+pub async fn set_session_model(
+    vm: &AgentOs,
+    vars: &Vars,
+    session_id: &str,
+    model: &str,
+) -> Result<JsonRpcResponse> {
+    let live_session_id = vars.live_id(session_id);
+    vm.set_session_model(live_session_id, model)
+        .await
+        .map_err(|error| anyhow!(error))
+}
+
+pub async fn cancel_session(
+    vm: &AgentOs,
+    vars: &mut Vars,
+    session_id: &str,
+) -> Result<JsonRpcResponse> {
+    let live_session_id = vars.live_id(session_id).to_owned();
+    // Drop the actor-side prompt future before sending the real cancel. If the
+    // prompt task remains alive, AgentOs::cancel_session resolves that local
+    // prompt and sends session/cancel in a detached fallback task. The actor
+    // action then observes only the synthetic result while the real cancel can
+    // remain queued behind an unowned prompt response. Aborting first leaves no
+    // local prompt resolver, so this call owns the single real ACP cancellation
+    // request through completion.
+    if let Some(prompt_task) = vars.prompt_tasks.remove(session_id) {
+        prompt_task.abort();
+    }
+    vm.cancel_session(&live_session_id)
+        .await
+        .map_err(|error| anyhow!(error))
 }
 
 pub async fn close_session(
@@ -700,7 +781,8 @@ pub async fn resume_session(
     let transcript_path = reconstruct_transcript_to_file(ctx, external_session_id).await?;
 
     // Call the sidecar resume orchestration through the client. The contract is
-    // `AcpResumeSessionRequest { sessionId, agentType, transcriptPath?, cwd, env }`
+    // `AcpResumeSessionRequest { sessionId, agentType, transcriptPath?, cwd,
+    // additionalDirectories, mcpServers, env }`
     // (spec §6); it returns the live session id (== external for the native tier,
     // a new id for the `session/new` fallback). The actor records the remap.
     //
@@ -711,6 +793,8 @@ pub async fn resume_session(
             ResumeSessionOptions {
                 transcript_path: Some(transcript_path),
                 cwd,
+                additional_directories: Vec::new(),
+                mcp_servers: Vec::new(),
                 env,
             },
         )

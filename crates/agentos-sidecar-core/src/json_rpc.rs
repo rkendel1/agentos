@@ -46,8 +46,25 @@ pub fn send_json_rpc<H: AcpHost>(
     let deadline = host.now_ms().saturating_add(timeout_ms);
     loop {
         if host.now_ms() >= deadline {
+            let cancel = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "$/cancel_request",
+                "params": { "requestId": response_id },
+            });
+            let cancel_status = match serde_json::to_vec(&cancel) {
+                Ok(mut line) => {
+                    line.push(b'\n');
+                    match host.write_stdin(process_id, &line) {
+                        Ok(()) => String::from("sent $/cancel_request notification"),
+                        Err(error) => {
+                            format!("failed to send $/cancel_request notification: {error}")
+                        }
+                    }
+                }
+                Err(error) => format!("failed to serialize $/cancel_request: {error}"),
+            };
             return Err(AcpCoreError::Execution(format!(
-                "timed out waiting for ACP response id={response_id}"
+                "timed out waiting for ACP response id={response_id}; {cancel_status}"
             )));
         }
         match host.poll_output(process_id)? {
@@ -99,7 +116,9 @@ mod tests {
         fn write_stdin(&mut self, _: &str, chunk: &[u8]) -> Result<(), AcpCoreError> {
             let request: Value = serde_json::from_slice(chunk.strip_suffix(b"\n").unwrap_or(chunk))
                 .expect("valid json line");
-            let id = request.get("id").and_then(Value::as_i64).unwrap();
+            let Some(id) = request.get("id").and_then(Value::as_i64) else {
+                return Ok(());
+            };
             let reply = json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}});
             let mut bytes = serde_json::to_vec(&reply).unwrap();
             bytes.push(b'\n');

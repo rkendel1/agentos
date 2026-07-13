@@ -4,9 +4,11 @@
 // (e.g. `cargo build -p agentos-actor-plugin`) to refresh it.
 import type {
 	ExecResult,
+	JsonRpcResponse,
 	PermissionReply,
 	ProcessInfo,
 	ProcessTreeNode,
+	SessionConfigOption,
 	SpawnedProcessInfo,
 	VirtualStat,
 } from "@rivet-dev/agentos-core";
@@ -153,7 +155,11 @@ export type AgentOsActions = {
 	listCronJobs: (c: Ctx) => Promise<SerializableCronJobInfo[]>;
 	cancelCronJob: (c: Ctx, id: string) => Promise<void>;
 	createSession: (c: Ctx, agentType: string, options?: CreateSessionOptions) => Promise<string>;
+	probeAgentConfig: (c: Ctx, agentType: string, options?: CreateSessionOptions) => Promise<SessionConfigOption[]>;
 	sendPrompt: (c: Ctx, sessionId: string, text: string) => Promise<PromptResult>;
+	sendPromptAsync: ( c: Ctx, sessionId: string, text: string, requestId: string, ) => Promise<void>;
+	setSessionModel: (c: Ctx, sessionId: string, model: string) => Promise<JsonRpcResponse>;
+	cancelSession: (c: Ctx, sessionId: string) => Promise<JsonRpcResponse>;
 	closeSession: (c: Ctx, sessionId: string) => Promise<void>;
 	listPersistedSessions: (c: Ctx) => Promise<PersistedSessionRecord[]>;
 	getSessionEvents: (c: Ctx, sessionId: string) => Promise<PersistedSessionEvent[]>;

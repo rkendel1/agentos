@@ -121,10 +121,16 @@ export class TmuxTerminal {
 
 	async waitForTextAbsent(
 		unexpected: string | RegExp,
-		options: { timeoutMs?: number; intervalMs?: number } = {},
+		options: {
+			timeoutMs?: number;
+			intervalMs?: number;
+			stableMs?: number;
+		} = {},
 	): Promise<string> {
 		const timeoutMs = options.timeoutMs ?? 30_000;
 		const deadline = Date.now() + timeoutMs;
+		const stableMs = options.stableMs ?? 0;
+		let absentSince: number | undefined;
 		let latest = "";
 		while (Date.now() < deadline) {
 			latest = await this.text();
@@ -132,7 +138,12 @@ export class TmuxTerminal {
 				typeof unexpected === "string"
 					? latest.includes(unexpected)
 					: unexpected.test(latest);
-			if (!present) return latest;
+			if (present) {
+				absentSince = undefined;
+			} else {
+				absentSince ??= Date.now();
+				if (Date.now() - absentSince >= stableMs) return latest;
+			}
 			await new Promise((resolve) =>
 				setTimeout(resolve, options.intervalMs ?? 100),
 			);

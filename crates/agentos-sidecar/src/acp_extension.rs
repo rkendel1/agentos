@@ -36,6 +36,13 @@ const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 // process output keep moving mid-turn.
 const ACP_JSON_RPC_POLL_INTERVAL: Duration = Duration::from_micros(250);
 const ACP_CANCEL_METHOD: &str = "session/cancel";
+const ACP_CANCEL_REQUEST_METHOD: &str = "$/cancel_request";
+const MAX_ACP_ADDITIONAL_DIRECTORIES: usize = 128;
+const MAX_ACP_GUEST_PATH_BYTES: usize = 4_096;
+/// Official stable ACP schema release implemented manually by this sidecar.
+/// See `.claude/skills/update-acp/SKILL.md`.
+#[allow(dead_code)]
+pub const ACP_IMPLEMENTED_SCHEMA_VERSION: &str = "1.19.0";
 /// Transcript-continuation preamble prepended (once) to the first prompt after a
 /// fallback resume. Lossy-but-universal floor: the agent is handed a *pointer* to
 /// the rendered transcript and reads it on demand with its own file tools. `{path}`
@@ -48,7 +55,7 @@ const ACP_RESUME_PROTOCOL_VERSION: i32 = 1;
 /// client's `defaultAcpClientCapabilities()` so resumed sessions behave like
 /// freshly created ones.
 const DEFAULT_RESUME_CLIENT_CAPABILITIES: &str =
-    "{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":true}";
+    "{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":true,\"session\":{\"configOptions\":{\"boolean\":{}}}}";
 const OPENCODE_SYSTEM_PROMPT_PATH: &str = "/tmp/agentos-system-prompt.md";
 const OPENCODE_DEFAULT_CONTEXT_PATHS: [&str; 11] = [
     ".github/copilot-instructions.md",
@@ -149,6 +156,8 @@ struct AdapterRestartState {
     args: Vec<String>,
     env: BTreeMap<String, String>,
     cwd: String,
+    additional_directories: Vec<String>,
+    mcp_servers: String,
     protocol_version: i32,
     client_capabilities: String,
     count: u32,
@@ -300,6 +309,8 @@ impl AcpExtension {
             args: args.clone(),
             env: env.clone(),
             cwd: request.cwd.clone(),
+            additional_directories: request.additional_directories.clone(),
+            mcp_servers: request.mcp_servers.clone(),
             protocol_version: request.protocol_version,
             client_capabilities: request.client_capabilities.clone(),
             count: 0,
@@ -460,14 +471,17 @@ impl AcpExtension {
         validate_initialize_result(&init_result, request.protocol_version)?;
         tracing::info!(target: "agentos_sidecar::perf", phase = "acp_initialize", elapsed_ms = __ti.elapsed().as_millis() as u64, "create_session_inner phase");
 
+        let session_new_params = session_lifecycle_params(
+            &request.cwd,
+            mcp_servers,
+            &request.additional_directories,
+            init_result.get("agentCapabilities"),
+        )?;
         let session_new = json!({
             "jsonrpc": "2.0",
             "id": 2,
             "method": "session/new",
-            "params": {
-                "cwd": request.cwd,
-                "mcpServers": mcp_servers,
-            },
+            "params": session_new_params,
         });
         let session_response = send_json_rpc_request(
             ctx,
@@ -621,6 +635,50 @@ impl AcpExtension {
                 request.session_id
             )));
         };
+
+        let mut acp_close_error = None;
+        match serialized_session_capability(session.agent_capabilities.as_deref(), "close") {
+            Ok(true) if !session.closed => {
+                let request_id = session.next_request_id;
+                let request = json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": "session/close",
+                    "params": { "sessionId": session.session_id },
+                });
+                let mut stdout = session.stdout_buffer.clone();
+                match send_json_rpc_request(
+                    &mut ctx,
+                    &session.process_id,
+                    &session.agent_type,
+                    request,
+                    request_id,
+                    SESSION_CLOSE_TIMEOUT,
+                    &mut stdout,
+                    None,
+                )
+                .await
+                {
+                    Ok(exchange) => {
+                        if !exchange.notifications.is_empty() {
+                            tracing::debug!(
+                                target: "agentos_sidecar::acp_extension",
+                                session_id = session.session_id,
+                                notifications = exchange.notifications.len(),
+                                "ACP adapter emitted notifications while closing session",
+                            );
+                        }
+                        if let Err(error) = response_result(exchange.response, "ACP session/close")
+                        {
+                            acp_close_error = Some(error);
+                        }
+                    }
+                    Err(error) => acp_close_error = Some(error),
+                }
+            }
+            Ok(_) => {}
+            Err(error) => acp_close_error = Some(error),
+        }
         let _ = ctx
             .close_stdin_wire(CloseStdinRequest {
                 process_id: session.process_id.clone(),
@@ -669,6 +727,9 @@ impl AcpExtension {
             process_id = session.process_id,
             "ACP session closed; adapter process terminated",
         );
+        if let Some(error) = acp_close_error {
+            return Err(error);
+        }
         Ok(AcpResponse::AcpSessionClosedResponse(
             AcpSessionClosedResponse {
                 session_id: request.session_id,
@@ -940,11 +1001,12 @@ impl AcpExtension {
             agent_type: request.agent_type.clone(),
             runtime: AcpRuntimeKind::JavaScript,
             cwd: request.cwd.clone(),
+            additional_directories: request.additional_directories.clone(),
             args: Vec::new(),
             env: request.env.clone(),
             protocol_version: ACP_RESUME_PROTOCOL_VERSION,
             client_capabilities: DEFAULT_RESUME_CLIENT_CAPABILITIES.to_string(),
-            mcp_servers: "[]".to_string(),
+            mcp_servers: request.mcp_servers.clone(),
             skip_os_instructions: true,
             additional_instructions: None,
         };
@@ -974,6 +1036,8 @@ impl AcpExtension {
             args: args.clone(),
             env: env.clone(),
             cwd: create_like.cwd.clone(),
+            additional_directories: create_like.additional_directories.clone(),
+            mcp_servers: create_like.mcp_servers.clone(),
             protocol_version: create_like.protocol_version,
             client_capabilities: create_like.client_capabilities.clone(),
             count: 0,
@@ -1110,18 +1174,26 @@ impl AcpExtension {
         validate_initialize_result(&init_result, create_like.protocol_version)?;
 
         let agent_capabilities = init_result.get("agentCapabilities").cloned();
+        let mcp_servers = parse_json_text(&request.mcp_servers, "mcpServers")?;
+        let lifecycle_params = session_lifecycle_params(
+            &request.cwd,
+            mcp_servers,
+            &request.additional_directories,
+            agent_capabilities.as_ref(),
+        )?;
 
         // Tier 1 — native (capability-gated). Re-probed caps decide eligibility.
         if let Some(native_resume_method) = native_resume_method(agent_capabilities.as_ref()) {
+            let mut load_params = lifecycle_params.clone();
+            load_params.insert(
+                String::from("sessionId"),
+                Value::String(request.session_id.clone()),
+            );
             let load = json!({
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": native_resume_method,
-                "params": {
-                    "sessionId": request.session_id,
-                    "cwd": request.cwd,
-                    "mcpServers": [],
-                },
+                "params": load_params,
             });
             let mut load_response = send_json_rpc_request(
                 ctx,
@@ -1178,10 +1250,7 @@ impl AcpExtension {
             "jsonrpc": "2.0",
             "id": 2,
             "method": "session/new",
-            "params": {
-                "cwd": request.cwd,
-                "mcpServers": [],
-            },
+            "params": lifecycle_params,
         });
         let session_response = send_json_rpc_request(
             ctx,
@@ -1531,9 +1600,12 @@ impl Extension for AcpExtension {
                     {
                         Some(ExtensionInterruptResponse {
                             interrupted_response_payload,
-                            interrupting_response_payload: Some(
-                                encode_interrupted_cancel_response(&request.session_id)?,
-                            ),
+                            // Re-queue the cancel frame after resolving the blocked
+                            // prompt. A synthetic response here used to consume the
+                            // frame without ever delivering session/cancel to the
+                            // adapter, leaving the harness query running and the next
+                            // prompt permanently busy.
+                            interrupting_response_payload: None,
                         })
                     }
                     AcpRequest::AcpCreateSessionRequest(_)
@@ -1785,7 +1857,12 @@ async fn send_json_rpc_request(
     loop {
         let now = Instant::now();
         if now >= deadline {
-            let cancel_status = if let Some(session_id) = event_session_id {
+            let request_cancel_status =
+                match write_request_cancel_notification(ctx, process_id, response_id).await {
+                    Ok(()) => String::from("sent $/cancel_request notification"),
+                    Err(error) => format!("failed to send $/cancel_request notification: {error}"),
+                };
+            let session_cancel_status = if let Some(session_id) = event_session_id {
                 match write_session_cancel_notification(ctx, process_id, session_id).await {
                     Ok(()) => String::from("sent session/cancel notification"),
                     Err(error) => format!("failed to send session/cancel notification: {error}"),
@@ -1793,6 +1870,7 @@ async fn send_json_rpc_request(
             } else {
                 String::from("no session/cancel notification for bootstrap request")
             };
+            let cancel_status = format!("{request_cancel_status}; {session_cancel_status}");
             if event_session_id.is_some() {
                 return Ok(JsonRpcExchange {
                     response: timeout_error_response(
@@ -1973,6 +2051,34 @@ async fn write_session_cancel_notification(
     Ok(())
 }
 
+async fn write_request_cancel_notification(
+    ctx: &mut ExtensionContext<'_>,
+    process_id: &str,
+    request_id: i64,
+) -> Result<(), SidecarError> {
+    let mut line =
+        serde_json::to_vec(&request_cancel_notification(request_id)).map_err(|error| {
+            SidecarError::InvalidState(format!(
+                "failed to serialize ACP request-cancel notification: {error}"
+            ))
+        })?;
+    line.push(b'\n');
+    ctx.write_stdin_wire(WriteStdinRequest {
+        process_id: process_id.to_string(),
+        chunk: line,
+    })
+    .await?;
+    Ok(())
+}
+
+fn request_cancel_notification(request_id: i64) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": ACP_CANCEL_REQUEST_METHOD,
+        "params": { "requestId": request_id },
+    })
+}
+
 fn session_cancel_notification(session_id: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -2003,21 +2109,6 @@ fn encode_interrupted_session_response(session_id: &str) -> Option<Vec<u8>> {
             "id": null,
             "result": {
                 "stopReason": "cancelled",
-            },
-        }),
-    )
-}
-
-fn encode_interrupted_cancel_response(session_id: &str) -> Option<Vec<u8>> {
-    encode_session_rpc_response(
-        session_id,
-        json!({
-            "jsonrpc": "2.0",
-            "id": null,
-            "result": {
-                "cancelled": true,
-                "requested": true,
-                "via": "prompt-interrupt",
             },
         }),
     )
@@ -2649,15 +2740,24 @@ async fn restart_handshake(
     let Some(native_resume_method) = native_resume_method(agent_capabilities.as_ref()) else {
         return Err(AdapterRestartError::Unsupported);
     };
+    let mcp_servers =
+        parse_json_text(&restart.mcp_servers, "mcpServers").map_err(AdapterRestartError::Failed)?;
+    let mut load_params = session_lifecycle_params(
+        &restart.cwd,
+        mcp_servers,
+        &restart.additional_directories,
+        agent_capabilities.as_ref(),
+    )
+    .map_err(AdapterRestartError::Failed)?;
+    load_params.insert(
+        String::from("sessionId"),
+        Value::String(session_id.to_string()),
+    );
     let load = json!({
         "jsonrpc": "2.0",
         "id": 2,
         "method": native_resume_method,
-        "params": {
-            "sessionId": session_id,
-            "cwd": restart.cwd,
-            "mcpServers": [],
-        },
+        "params": load_params,
     });
     let load_response = send_json_rpc_request(
         ctx,
@@ -2746,9 +2846,82 @@ async fn kill_process_best_effort(ctx: &mut ExtensionContext<'_>, process_id: &s
         .await;
 }
 
+fn session_capability(agent_capabilities: Option<&Value>, name: &str) -> bool {
+    agent_capabilities
+        .and_then(Value::as_object)
+        .and_then(|caps| caps.get("sessionCapabilities"))
+        .and_then(Value::as_object)
+        .and_then(|caps| caps.get(name))
+        .is_some_and(Value::is_object)
+}
+
+fn serialized_session_capability(
+    agent_capabilities: Option<&str>,
+    name: &str,
+) -> Result<bool, SidecarError> {
+    agent_capabilities
+        .map(|capabilities| {
+            parse_json_text(capabilities, "agentCapabilities")
+                .map(|capabilities| session_capability(Some(&capabilities), name))
+        })
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+fn session_lifecycle_params(
+    cwd: &str,
+    mcp_servers: Value,
+    additional_directories: &[String],
+    agent_capabilities: Option<&Value>,
+) -> Result<Map<String, Value>, SidecarError> {
+    if additional_directories.len() > MAX_ACP_ADDITIONAL_DIRECTORIES {
+        return Err(SidecarError::InvalidState(format!(
+            "ACP additionalDirectories exceeds {MAX_ACP_ADDITIONAL_DIRECTORIES} entries"
+        )));
+    }
+    for (index, directory) in additional_directories.iter().enumerate() {
+        if !directory.starts_with('/') {
+            return Err(SidecarError::InvalidState(format!(
+                "ACP additionalDirectories[{index}] must be an absolute guest path"
+            )));
+        }
+        if directory.len() > MAX_ACP_GUEST_PATH_BYTES {
+            return Err(SidecarError::InvalidState(format!(
+                "ACP additionalDirectories[{index}] exceeds {MAX_ACP_GUEST_PATH_BYTES} bytes"
+            )));
+        }
+    }
+    if !additional_directories.is_empty()
+        && !session_capability(agent_capabilities, "additionalDirectories")
+    {
+        return Err(SidecarError::InvalidState(String::from(
+            "ACP agent does not advertise sessionCapabilities.additionalDirectories",
+        )));
+    }
+
+    let mut params = Map::from_iter([
+        (String::from("cwd"), Value::String(cwd.to_string())),
+        (String::from("mcpServers"), mcp_servers),
+    ]);
+    if !additional_directories.is_empty() {
+        params.insert(
+            String::from("additionalDirectories"),
+            Value::Array(
+                additional_directories
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
+    }
+    Ok(params)
+}
+
 /// Return the adapter native-resume RPC method from re-probed
-/// `agentCapabilities`. Prefer ACP `loadSession`/`session/load`; fall back to the
-/// non-standard `resume`/`session/resume` capability some adapters expose.
+/// `agentCapabilities`. Prefer ACP `loadSession`/`session/load`; then use stable
+/// `sessionCapabilities.resume`/`session/resume`. The final top-level boolean is
+/// retained for adapters that implemented AgentOS's pre-standard resume draft.
 fn native_resume_method(agent_capabilities: Option<&Value>) -> Option<&'static str> {
     let caps = agent_capabilities.and_then(Value::as_object)?;
     if caps
@@ -2758,7 +2931,9 @@ fn native_resume_method(agent_capabilities: Option<&Value>) -> Option<&'static s
     {
         return Some("session/load");
     }
-    if caps.get("resume").and_then(Value::as_bool).unwrap_or(false) {
+    if session_capability(agent_capabilities, "resume")
+        || caps.get("resume").and_then(Value::as_bool).unwrap_or(false)
+    {
         return Some("session/resume");
     }
     None
@@ -2950,7 +3125,7 @@ fn is_model_config_option(value: &Value) -> bool {
             || map
                 .get("category")
                 .and_then(Value::as_str)
-                .is_some_and(|category| category == "model")
+                .is_some_and(|category| category == "model" || category == "model_config")
     })
 }
 
@@ -2962,7 +3137,7 @@ fn derive_config_options(agent_type: &str, session_result: &Map<String, Value>) 
         .get("currentModelId")
         .and_then(Value::as_str)
         .map(String::from);
-    let allowed_values = models
+    let options = models
         .get("availableModels")
         .and_then(Value::as_array)
         .map(|models| {
@@ -2972,18 +3147,20 @@ fn derive_config_options(agent_type: &str, session_result: &Map<String, Value>) 
                 .filter_map(|model| {
                     let model_id = model.get("modelId")?.as_str()?;
                     let mut item = Map::from_iter([(
-                        String::from("id"),
+                        String::from("value"),
                         Value::String(String::from(model_id)),
                     )]);
                     if let Some(name) = model.get("name").and_then(Value::as_str) {
-                        item.insert(String::from("label"), Value::String(String::from(name)));
+                        item.insert(String::from("name"), Value::String(String::from(name)));
+                    } else {
+                        item.insert(String::from("name"), Value::String(String::from(model_id)));
                     }
                     Some(Value::Object(item))
                 })
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    if current_model_id.is_none() && allowed_values.is_empty() {
+    if current_model_id.is_none() && options.is_empty() {
         return Vec::new();
     }
 
@@ -2993,8 +3170,9 @@ fn derive_config_options(agent_type: &str, session_result: &Map<String, Value>) 
             String::from("category"),
             Value::String(String::from("model")),
         ),
-        (String::from("label"), Value::String(String::from("Model"))),
-        (String::from("allowedValues"), Value::Array(allowed_values)),
+        (String::from("name"), Value::String(String::from("Model"))),
+        (String::from("type"), Value::String(String::from("select"))),
+        (String::from("options"), Value::Array(options)),
         (
             String::from("readOnly"),
             Value::Bool(agent_type == "opencode"),
@@ -3071,6 +3249,45 @@ mod tests {
     #[test]
     fn acp_extension_uses_agent_os_namespace() {
         assert_eq!(AcpExtension::new().namespace(), ACP_EXTENSION_NAMESPACE);
+        assert_eq!(ACP_IMPLEMENTED_SCHEMA_VERSION, "1.19.0");
+    }
+
+    #[test]
+    fn cancel_interrupt_resolves_prompt_and_requeues_cancel_for_adapter_delivery() {
+        let extension = AcpExtension::new();
+        let prompt = serde_bare::to_vec(&AcpRequest::AcpSessionRequest(AcpSessionRequest {
+            session_id: String::from("session-1"),
+            method: String::from("session/prompt"),
+            params: None,
+        }))
+        .expect("encode prompt");
+        let cancel = serde_bare::to_vec(&AcpRequest::AcpSessionRequest(AcpSessionRequest {
+            session_id: String::from("session-1"),
+            method: String::from("session/cancel"),
+            params: None,
+        }))
+        .expect("encode cancel");
+
+        let interrupted = extension
+            .interrupt_blocking_request(
+                &prompt,
+                ExtensionInterruptRequest::ExtensionPayload(&cancel),
+            )
+            .expect("matching cancel interrupts prompt");
+
+        assert!(
+            interrupted.interrupting_response_payload.is_none(),
+            "the stdio transport must requeue the cancel frame instead of consuming it synthetically"
+        );
+        let response: AcpResponse =
+            serde_bare::from_slice(&interrupted.interrupted_response_payload)
+                .expect("decode interrupted prompt response");
+        let AcpResponse::AcpSessionRpcResponse(response) = response else {
+            panic!("unexpected interrupted prompt response: {response:?}");
+        };
+        let response: Value =
+            serde_json::from_str(&response.response).expect("prompt response JSON");
+        assert_eq!(response["result"]["stopReason"], "cancelled");
     }
 
     #[test]
@@ -3214,6 +3431,51 @@ mod tests {
     }
 
     #[test]
+    fn request_cancel_notification_has_stable_acp_shape() {
+        assert_eq!(
+            request_cancel_notification(17),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "$/cancel_request",
+                "params": { "requestId": 17 },
+            })
+        );
+    }
+
+    #[test]
+    fn stable_resume_and_additional_directory_capabilities_are_detected() {
+        let capabilities = json!({
+            "sessionCapabilities": {
+                "resume": {},
+                "additionalDirectories": {},
+            }
+        });
+        assert_eq!(
+            native_resume_method(Some(&capabilities)),
+            Some("session/resume")
+        );
+        let params = session_lifecycle_params(
+            "/workspace",
+            json!([]),
+            &[String::from("/reference")],
+            Some(&capabilities),
+        )
+        .expect("advertised additional directories");
+        assert_eq!(params["additionalDirectories"], json!(["/reference"]));
+
+        let error = session_lifecycle_params(
+            "/workspace",
+            json!([]),
+            &[String::from("/reference")],
+            Some(&json!({})),
+        )
+        .expect_err("unadvertised additional directories must fail");
+        assert!(error
+            .to_string()
+            .contains("sessionCapabilities.additionalDirectories"));
+    }
+
+    #[test]
     fn cancel_method_not_found_detection_accepts_error_data_or_message() {
         assert!(is_cancel_method_not_found(&json!({
             "jsonrpc": "2.0",
@@ -3279,10 +3541,31 @@ mod tests {
             "id": "provider-model",
             "category": "model",
         })));
+        assert!(is_model_config_option(&json!({
+            "id": "provider-model",
+            "category": "model_config",
+        })));
         assert!(!is_model_config_option(&json!({
             "id": "thought-level",
             "category": "thought_level",
         })));
+    }
+
+    #[test]
+    fn derived_model_config_uses_stable_select_shape() {
+        let result = Map::from_iter([(
+            String::from("models"),
+            json!({
+                "currentModelId": "gpt-5",
+                "availableModels": [{ "modelId": "gpt-5", "name": "GPT-5" }],
+            }),
+        )]);
+        let options = derive_config_options("opencode", &result);
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0]["type"], "select");
+        assert_eq!(options[0]["name"], "Model");
+        assert_eq!(options[0]["options"][0]["value"], "gpt-5");
+        assert!(options[0].get("allowedValues").is_none());
     }
 
     #[test]
@@ -3385,6 +3668,8 @@ mod tests {
                 args: Vec::new(),
                 env: BTreeMap::new(),
                 cwd: String::from("/"),
+                additional_directories: Vec::new(),
+                mcp_servers: String::from("[]"),
                 protocol_version: 1,
                 client_capabilities: String::from("{}"),
                 count: 0,

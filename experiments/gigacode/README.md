@@ -7,8 +7,9 @@ GUI backed by AgentOS actors over RivetKit.
 OpenCode attach
     -> Gigacode OpenCode-compatible API (:2468)
         -> RivetKit client
-            -> one AgentOS actor per OpenCode session (:2469)
-                -> one ACP session using Claude Code, Codex, Pi, or OpenCode
+            -> one SQLite coordinator actor (:2469)
+            -> one AgentOS workspace actor per canonical cwd
+                -> many logical sessions using Claude Code, Codex, Pi, or OpenCode
 ```
 
 The implementation intentionally lives in one TypeScript entrypoint,
@@ -19,40 +20,50 @@ running `opencode attach`. `gigacode run ...` uses OpenCode's headless
 
 The daemon is machine-wide rather than workspace-bound. It exposes the OpenCode
 API before the Rivet engine finishes booting so OpenCode can render immediately.
-Each OpenCode session then creates its own AgentOS actor with durable Rivet actor
-creation input containing that session's cwd and workspace mount. Starting
+The coordinator actor owns the durable session index in embedded SQLite. A
+canonical host cwd maps to one durable AgentOS actor whose creation input mounts
+that directory at `/workspace`; every OpenCode session has independent durable
+metadata and transcript state inside the shared workspace actor. Gigacode keeps
+at most one ACP harness process active in an actor at a time because the current
+AgentOS event stream does not reliably multiplex multiple live Claude ACP
+processes in one VM. Switching logical sessions closes the prior ACP process and
+rehydrates the selected one with a bounded transcript handoff. Starting
 Gigacode from another directory reuses the same daemon and does not restart
 Rivet.
 
-## Full-host local sandbox mode
+Agent model catalogs are discovered from each harness's ACP session config and
+stored in one machine-wide cache at `$GIGACODE_STATE_DIR/models.json`. OpenCode
+loads providers before rendering its TUI, so the first `/provider` request waits
+for discovery when that cache does not exist. Later daemon starts serve the
+cache immediately and refresh it in the background.
 
-**Gigacode intentionally has read-write access to the host filesystem. It is
-not a security sandbox and must not be used to run untrusted prompts or
-software.** This experiment exists to exercise the AgentOS sandbox API and
-OpenCode integration against a local VM while retaining complete access to the
-development machine.
+When the client autospawns the daemon, it mirrors plain `[gigacode]` startup
+milestones to the terminal until provider bootstrap finishes. Durations are
+shown beside completed phases, while detailed output remains in
+`$GIGACODE_STATE_DIR/daemon.log`; per-session Pino JSONL is never mixed into the
+interactive startup display.
+
+## Local workspace mode
+
+**Gigacode intentionally has read-write access to the selected host workspace.
+It is not a security boundary and must not be used to run untrusted prompts or
+software.** Other host directories are not mounted, apart from the explicit
+credential directories below.
 
 Every AgentOS VM receives these mounts:
 
 ```text
 Guest path                  Host path                         Access
-<active workspace>          <active workspace>               read-write
-/host                       /                                 read-write
+/workspace                  <canonical active cwd>            read-write
 /home/agentos/.claude       ~/.claude                         read-write
 /home/agentos/.codex        ~/.codex                          read-write
 /home/agentos/.pi           ~/.pi                             read-write
 ```
 
-The `/host` mount exposes the real host filesystem using the daemon user's Unix
-permissions; it does not grant root privileges. For example, `/etc/hosts` is
-visible inside the VM as `/host/etc/hosts`, and `~/agent-os` is visible as
-`/host/home/<user>/agent-os`. The active workspace is mounted a second time at
-its original absolute path so coding tools can use their normal cwd without
-rewriting paths.
-
 Gigacode adds AgentOS system instructions explaining that commands execute in
-the local AgentOS VM, not Docker, and that arbitrary host files are accessed
-through `/host`. Writes through `/host` affect the real machine immediately.
+the local AgentOS VM, not Docker, and that `/workspace` is the active project.
+Writes through `/workspace` affect the real project immediately using the
+daemon user's Unix permissions.
 
 ## Run
 
@@ -88,16 +99,15 @@ gigacode daemon             # foreground daemon
 gigacode daemon start       # detached daemon
 gigacode daemon status
 gigacode daemon stop
-gigacode shell             # fresh AgentOS actor, destroyed when the shell exits
+gigacode shell             # shell in the cwd's shared workspace actor
 gigacode shell sh          # optionally choose the guest command and arguments
 gigacode run --model claude/default "Summarize this workspace"
 gigacode debugger [actorID] # open the local Rivet inspector
 ```
 
-`gigacode shell` creates a new temporary AgentOS actor with the same software,
-mounts, credentials, environment, and workspace as normal Gigacode sessions. It
-attaches the actor's PTY to the host terminal and destroys the actor when the
-guest shell exits.
+`gigacode shell` attaches a PTY to the same per-cwd workspace actor used by
+OpenCode sessions. Exiting the shell closes the connection but leaves the
+durable workspace actor available for later sessions.
 
 Configuration:
 
@@ -128,6 +138,18 @@ Configuration:
   tests; these values are not added to other harness sessions
 - `GIGACODE_LOG_LEVEL` — Pino level for per-session structured logs (default
   `info`)
+- `GIGACODE_MAX_PROMPT_QUEUE_PER_SESSION` — maximum queued turns for one
+  session (default `64`)
+- `GIGACODE_MAX_MESSAGES_PER_SESSION` — maximum projected OpenCode messages in
+  one session (default `10000`)
+- `GIGACODE_MAX_MESSAGE_STORE_BYTES` — maximum durable message-store size
+  (default `67108864`)
+- `GIGACODE_MAX_FS_FIND_SCAN` / `GIGACODE_MAX_FS_FIND_RESULTS` — bounds for
+  OpenCode's recursive file completion (defaults `50000` and `200`)
+- `GIGACODE_MAX_HARNESS_HANDOFF_BYTES` — maximum transcript supplied when a
+  session switches harnesses (default `65536`)
+- `GIGACODE_CANCEL_QUIESCE_TIMEOUT_MS` — maximum time the next turn waits for
+  the same AgentOS session to acknowledge cancellation (default `30000`)
 
 Each OpenCode session receives an asynchronous Pino JSONL log at
 `$GIGACODE_STATE_DIR/session-logs/<session-id>.jsonl` (by default under
@@ -179,16 +201,14 @@ missing harness.
 
 The E2E suite starts LLMock, invokes the Gigacode client in headless `run` mode,
 and verifies that the client autospawns a fresh daemon and local Rivet engine.
-It uses the OpenCode TypeScript SDK to verify provider discovery, actor-backed
-session listing, multiple turns on one Claude session, Pi prompting, message
-history, cleanup, and actors mounted at two different workspaces under one
-unchanged daemon PID. It also restarts the daemon without deleting Rivet state,
-then verifies that the same OpenCode session and ACP session IDs are reused for
-another successful turn. Finally, the reusable
-[`TmuxTerminal`](./tmux-terminal.ts) driver launches the globally installed
-`gigacode` command, opens the real OpenCode TUI, searches for Pi in the model
-selector, types a prompt, presses Enter, and snapshots the rendered LLMock
-response.
+The OpenCode v2 TypeScript SDK exercises provider discovery, file search,
+session CRUD and directory isolation, durable resume, multiple turns, FIFO
+queueing, cancellation, permissions, streamed tool calls, shell success/error/
+cancellation, Claude/Pi prompting, harness switching, SSE replay, and debugger
+command discovery. The reusable [`TmuxTerminal`](./tmux-terminal.ts) driver then
+launches the globally installed `gigacode` command and drives the real OpenCode
+TUI through ordered multi-turn prompts, model selection, cancellation, queued
+input, `!` shell mode, and slash commands while retaining terminal snapshots.
 
 Build the native AgentOS artifacts once, then run the suite:
 
@@ -204,21 +224,33 @@ reach LLMock on its random loopback port.
 ## Deliberate experiment boundaries
 
 - The OpenCode provider groups are AgentOS harnesses, not inference providers.
-  Each currently exposes a single `default` pseudo-model. AgentOS's RivetKit
-  actor surface does not yet expose live ACP config options, so showing the
-  harness's actual model/mode/thought-level values would be misleading.
-- Session listing is derived from `GET /actors?name=vm`; there is no second
-  actor or coordinator database. Titles and message projections are best-effort
-  daemon memory, while AgentOS persists the underlying ACP event history in the
-  session actor.
-- The daemon restarts automatically when Gigacode is invoked from a different
-  workspace so the session cwd follows the caller. Regardless of cwd, the full
-  host remains available read-write under `/host` by deliberate experiment
-  design.
-- The compatibility routes needed by the OpenCode attach/TUI flow are present.
-  File, PTY, LSP, formatter, sharing, fork, and question workflows are currently
-  conservative empty/no-op responses and are called out in the source route
-  table.
-- `gigacode debugger` is the reliable debugger entrypoint. OpenCode's `/command`
-  surface describes prompt templates and cannot safely launch a host browser,
-  so Gigacode does not disguise a host-side action as an OpenCode prompt command.
+  Models within each group come from the harness's ACP model config option. A
+  harness that does not advertise models retains a `default` fallback. Changing
+  harnesses closes the old ACP session and creates a new one with a bounded text
+  transcript handoff; this preserves conversational context but not harness-
+  private state.
+- Session listing comes from a dedicated coordinator actor whose embedded
+  SQLite database stores the OpenCode session-to-workspace/ACP-session mapping.
+  The bounded OpenCode message projection remains beside Rivet state, while
+  AgentOS persists the underlying ACP event history in each workspace actor.
+  ACP process IDs are valid only for one daemon generation; after a restart,
+  Gigacode preserves the logical session and projected messages, then creates a
+  fresh ACP process with transcript handoff on the next turn.
+- One machine-wide daemon serves every cwd. Each request supplies its directory;
+  a canonical cwd selects one workspace actor and its creation input mounts only
+  that host directory at `/workspace`. Deleting a session closes its ACP session
+  but intentionally retains the reusable workspace actor.
+- Recursive file completion and file prompt parts are supported. OpenCode PTY
+  hosting, LSP/formatter management, sharing, questions, worktrees, fork,
+  revert, and OpenCode filesystem snapshots remain explicit non-goals rather
+  than successful no-ops.
+- `gigacode debugger` opens the inspector directly. OpenCode also discovers a
+  `gigacode-debugger` custom command through `/command`; invoking it asks the
+  daemon to open the inspector for the current AgentOS actor.
+- `/diff`, todos, children, MCPs, skills, LSPs, and formatters return schema-
+  correct empty collections because Gigacode has no corresponding AgentOS
+  objects. Sharing is disabled in `/config`; unsupported mutation routes return
+  an explicit error.
+
+The audited route and workflow matrix, including intentional omissions, is in
+[`COMPATIBILITY.md`](./COMPATIBILITY.md).

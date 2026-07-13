@@ -26,6 +26,18 @@ function fakeSession(overrides = {}) {
 	};
 }
 
+test("pi advertises and implements stable session/close", async () => {
+	let aborted = false;
+	const agent = new PiSdkAgent(makeConn());
+	const capabilities = await agent.initialize({});
+	assert.deepEqual(capabilities.agentCapabilities.sessionCapabilities.close, {});
+	agent.sessionId = "s1";
+	agent.session = fakeSession({ abort: async () => (aborted = true) });
+	assert.deepEqual(await agent.closeSession({ sessionId: "s1" }), {});
+	assert.ok(aborted);
+	assert.equal(agent.session, null);
+});
+
 // ── Fix #3: editSnapshots is cleared each turn (no unbounded leak) ──
 test("pi #3: prompt() clears leaked edit snapshots from a prior aborted turn", async () => {
 	const agent = new PiSdkAgent(makeConn());

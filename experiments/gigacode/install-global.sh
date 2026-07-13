@@ -88,7 +88,20 @@ mkdir -p "$staging/software"
 for package in \
 	coreutils sed grep gawk findutils diffutils tar gzip \
 	claude-code codex-cli opencode pi; do
-	package_source=$(find "$staging/node_modules/.pnpm" -path "*/node_modules/@agentos-software/$package/dist/package.aospkg" -print -quit)
+	case "$package" in
+		claude-code) local_package="$repo_root/registry/agent/claude/dist/package.aospkg" ;;
+		pi) local_package="$repo_root/registry/agent/pi/dist/package.aospkg" ;;
+		coreutils|sed|grep|gawk|findutils|diffutils|tar|gzip)
+			local_package="$repo_root/registry/software/$package/dist/package.aospkg"
+			;;
+		*) local_package="" ;;
+	esac
+	package_source=""
+	if [[ -n "$local_package" && -f "$local_package" ]]; then
+		package_source="$local_package"
+	else
+		package_source=$(find "$staging/node_modules/.pnpm" -path "*/node_modules/@agentos-software/$package/dist/package.aospkg" -print -quit)
+	fi
 	installed_package="$install_root/software/$package.aospkg"
 	if [[ -z "$package_source" && -f "$installed_package" ]]; then
 		package_source="$installed_package"
@@ -100,7 +113,7 @@ for package in \
 	cp "$package_source" "$staging/software/$package.aospkg"
 done
 
-if [[ ! -x "$staging/node_modules/.bin/tsx" || ! -x "$staging/node_modules/.bin/opencode" || ! -f "$staging/gigacode.ts" ]]; then
+if [[ ! -x "$staging/node_modules/.bin/tsx" || ! -f "$staging/node_modules/tsx/dist/loader.mjs" || ! -x "$staging/node_modules/.bin/opencode" || ! -f "$staging/gigacode.ts" ]]; then
 	echo "Gigacode deployment did not contain its runtime entrypoint." >&2
 	exit 1
 fi
@@ -147,7 +160,7 @@ if [[ "$client_mode" == 1 && -x "$opencode_bin" ]] && \
 	fi
 	exec "$opencode_bin" attach "$api_endpoint/opencode" "$@"
 fi
-if [[ ! -x "$runtime_bin/tsx" || ! -x "$runtime_bin/opencode" ]]; then
+if [[ ! -x "$runtime_bin/tsx" || ! -f "$install_root/node_modules/tsx/dist/loader.mjs" || ! -x "$runtime_bin/opencode" ]]; then
 	recovery=$(mktemp -d "$install_root/.runtime.XXXXXX")
 	cleanup() { rm -rf "$recovery"; }
 	trap cleanup EXIT

@@ -21,6 +21,7 @@
 		"@rivet-dev/agentos": "workspace:*",
 		"opencode-ai": "1.17.18",
 		"pino": "9.14.0",
+		"rivetkit": "catalog:rivetkit",
 		"tsx": "^4.19.0"
 	},
 	"devDependencies": {

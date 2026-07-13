@@ -2276,6 +2276,9 @@ importers:
       pino:
         specifier: 9.14.0
         version: 9.14.0
+      rivetkit:
+        specifier: catalog:rivetkit
+        version: 0.0.0-stack-feat-rivetkit-forward-inspector-tabs-to-native-plugin-actors-qkwmksyy.d2859b0(@opentelemetry/api@1.9.0)(better-sqlite3@12.8.0)(ws@8.21.0(bufferutil@4.1.0))
       tsx:
         specifier: ^4.19.0
         version: 4.21.0
@@ -2970,8 +2973,8 @@ importers:
   registry/agent/claude:
     dependencies:
       '@agentclientprotocol/sdk':
-        specifier: ^0.16.1
-        version: 0.16.1(zod@4.3.6)
+        specifier: ^1.2.1
+        version: 1.2.1(zod@4.3.6)
       '@anthropic-ai/claude-agent-sdk':
         specifier: 0.2.87
         version: 0.2.87(@cfworker/json-schema@4.1.1)(zod@4.3.6)
@@ -3029,8 +3032,8 @@ importers:
   registry/agent/pi:
     dependencies:
       '@agentclientprotocol/sdk':
-        specifier: ^0.16.1
-        version: 0.16.1(zod@4.3.6)
+        specifier: ^1.2.1
+        version: 1.2.1(zod@4.3.6)
       '@mariozechner/pi-ai':
         specifier: 0.60.0
         version: 0.60.0(@modelcontextprotocol/sdk@1.29.0(@cfworker/json-schema@4.1.1)(zod@4.3.6))(bufferutil@4.1.0)(ws@8.21.0(bufferutil@4.1.0))(zod@4.3.6)
@@ -3630,6 +3633,11 @@ packages:
 
   '@agentclientprotocol/sdk@0.16.1':
     resolution: {integrity: sha512-1ad+Sc/0sCtZGHthxxvgEUo5Wsbw16I+aF+YwdiLnPwkZG8KAGUEAPK6LM6Pf69lCyJPt1Aomk1d+8oE3C4ZEw==}
+    peerDependencies:
+      zod: ^3.25.0 || ^4.0.0
+
+  '@agentclientprotocol/sdk@1.2.1':
+    resolution: {integrity: sha512-jwYUdOQR7tc+Zfch53VL4JJyUNK/46q03uUTYb+PjECsmnNl94XFXOfYLJ8RBpMNidXd1rpOAVgb0vqD98xImA==}
     peerDependencies:
       zod: ^3.25.0 || ^4.0.0
 
@@ -8958,6 +8966,10 @@ snapshots:
       zod: 3.25.76
 
   '@agentclientprotocol/sdk@0.16.1(zod@4.3.6)':
+    dependencies:
+      zod: 4.3.6
+
+  '@agentclientprotocol/sdk@1.2.1(zod@4.3.6)':
     dependencies:
       zod: 4.3.6
 

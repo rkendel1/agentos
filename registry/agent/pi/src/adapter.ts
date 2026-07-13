@@ -22,14 +22,19 @@ import type {
 	AuthenticateRequest,
 	AuthenticateResponse,
 	CancelNotification,
+	CloseSessionRequest,
+	CloseSessionResponse,
 	InitializeRequest,
 	InitializeResponse,
 	NewSessionRequest,
 	NewSessionResponse,
 	PromptRequest,
 	PromptResponse,
+	SessionConfigOption,
 	SetSessionModeRequest,
 	SetSessionModeResponse,
+	SetSessionConfigOptionRequest,
+	SetSessionConfigOptionResponse,
 	SessionNotification,
 } from "@agentclientprotocol/sdk";
 import type {
@@ -132,6 +137,7 @@ export function resolveSessionManager(
 type ModelLike = {
 	id: string;
 	provider: string;
+	name?: string;
 	baseUrl?: string;
 	reasoning?: boolean;
 };
@@ -206,7 +212,7 @@ type SettingsManagerInstanceLike = {
 
 type ModelRegistryInstanceLike = {
 	find(provider: string, modelId: string): ModelLike | undefined;
-	getAvailable(): Promise<ModelLike[]>;
+	getAll(): ModelLike[];
 	getApiKey(model: ModelLike): Promise<string | undefined>;
 	getApiKeyForProvider(provider: string): Promise<string | undefined>;
 	isUsingOAuth(model: ModelLike): boolean;
@@ -254,6 +260,12 @@ type PiSessionLike = {
 	setThinkingLevel(level: string): void;
 };
 
+type ModelSelectablePiSession = PiSessionLike & {
+	readonly model?: ModelLike;
+	readonly modelRegistry: ModelRegistryInstanceLike;
+	setModel(model: ModelLike): Promise<void>;
+};
+
 type PiSdkRuntime = {
 	Agent: PiAgentCoreLike;
 	AuthStorage: {
@@ -270,7 +282,7 @@ type PiSdkRuntime = {
 	DEFAULT_THINKING_LEVEL: string;
 	ModelRegistry: new (authStorage: unknown, modelsPath?: string) => {
 		find(provider: string, modelId: string): ModelLike | undefined;
-		getAvailable(): Promise<ModelLike[]>;
+		getAll(): ModelLike[];
 		getApiKey(model: ModelLike): Promise<string | undefined>;
 		getApiKeyForProvider(provider: string): Promise<string | undefined>;
 		isUsingOAuth(model: ModelLike): boolean;
@@ -842,6 +854,7 @@ export class PiSdkAgent implements Agent {
 				version: "0.1.0",
 			},
 			agentCapabilities: {
+				sessionCapabilities: { close: {} },
 				promptCapabilities: {
 					image: true,
 					audio: false,
@@ -941,6 +954,7 @@ export class PiSdkAgent implements Agent {
 		return {
 			sessionId: this.sessionId,
 			modes,
+			configOptions: await this.modelConfigOptions(),
 		};
 	}
 
@@ -1008,6 +1022,18 @@ export class PiSdkAgent implements Agent {
 		await this.session?.abort();
 	}
 
+	async closeSession(
+		params: CloseSessionRequest,
+	): Promise<CloseSessionResponse> {
+		if (!this.session || params.sessionId !== this.sessionId) {
+			throw new Error(`Unknown Pi session: ${params.sessionId}`);
+		}
+		await this.cancel({ sessionId: params.sessionId });
+		this.dispose();
+		this.sessionId = "";
+		return {};
+	}
+
 	async setSessionMode(
 		params: SetSessionModeRequest,
 	): Promise<SetSessionModeResponse | void> {
@@ -1021,6 +1047,65 @@ export class PiSdkAgent implements Agent {
 			sessionUpdate: "current_mode_update" as const,
 			currentModeId: params.modeId,
 		});
+	}
+
+	async setSessionConfigOption(
+		params: SetSessionConfigOptionRequest,
+	): Promise<SetSessionConfigOptionResponse> {
+		if (params.configId !== "model" || typeof params.value !== "string") {
+			throw new Error(`Unsupported Pi config option: ${params.configId}`);
+		}
+		const session = this.modelSession();
+		const separator = params.value.indexOf("/");
+		if (separator <= 0 || separator === params.value.length - 1) {
+			throw new Error(`Invalid Pi model id: ${params.value}`);
+		}
+		const provider = params.value.slice(0, separator);
+		const modelId = params.value.slice(separator + 1);
+		const model = session.modelRegistry.find(provider, modelId);
+		if (!model) throw new Error(`Unknown Pi model: ${params.value}`);
+		await session.setModel(model);
+		const configOptions = await this.modelConfigOptions();
+		await this.emit({
+			sessionUpdate: "config_option_update",
+			configOptions,
+		});
+		return { configOptions };
+	}
+
+	private modelSession(): ModelSelectablePiSession {
+		if (!this.session) throw new Error("No session created");
+		return this.session as ModelSelectablePiSession;
+	}
+
+	private async modelConfigOptions(): Promise<SessionConfigOption[]> {
+		const session = this.modelSession();
+		const models = session.modelRegistry.getAll();
+		if (models.length === 0) return [];
+		const grouped = new Map<string, ModelLike[]>();
+		for (const model of models) {
+			const values = grouped.get(model.provider) ?? [];
+			values.push(model);
+			grouped.set(model.provider, values);
+		}
+		const current = session.model ?? models[0];
+		return [
+			{
+				id: "model",
+				name: "Model",
+				category: "model",
+				type: "select",
+				currentValue: `${current.provider}/${current.id}`,
+				options: [...grouped].map(([provider, values]) => ({
+					group: provider,
+					name: provider,
+					options: values.map((model) => ({
+						value: `${model.provider}/${model.id}`,
+						name: model.name ?? model.id,
+					})),
+				})),
+			},
+		];
 	}
 
 	async authenticate(

@@ -94,7 +94,8 @@ pub use session::{
     AgentCapabilities, AgentExitEvent, AgentExitStream, AgentExitSubscription, AgentInfo,
     AgentRegistryEntry, ConfigAllowedValue, CreateSessionOptions, McpServerConfig, PermissionReply,
     PermissionRequest, PromptCapabilities, PromptResult, ResumeSessionOptions, ResumeSessionResult,
-    SessionConfigOption, SessionId, SessionInfo, SessionInitData, SessionMode, SessionModeState,
+    SessionConfigOption, SessionCost, SessionId, SessionInfo, SessionInitData, SessionMode,
+    SessionModeState, SessionUsage,
 };
 
 pub use json_rpc::{

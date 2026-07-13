@@ -466,6 +466,7 @@ fn create_session_request(adapter: &Path, cwd: &Path) -> AcpRequest {
         agent_type: agent_type_for_adapter(adapter),
         runtime: AcpRuntimeKind::JavaScript,
         cwd: cwd.to_string_lossy().into_owned(),
+        additional_directories: Vec::new(),
         args: Vec::new(),
         env: HashMap::new(),
         protocol_version: i32::from(ACP_PROTOCOL_VERSION),

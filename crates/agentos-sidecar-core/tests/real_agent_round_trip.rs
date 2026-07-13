@@ -44,6 +44,11 @@ impl AcpHost for NodeChildAcpHost {
         let entrypoint = request
             .entrypoint
             .ok_or_else(|| AcpCoreError::InvalidState("missing agent entrypoint".into()))?;
+        let entrypoint = if entrypoint == "/opt/agentos/bin/echo-agent" {
+            echo_agent_path()
+        } else {
+            PathBuf::from(entrypoint)
+        };
         let mut command = Command::new("node");
         command
             .arg(&entrypoint)
@@ -149,7 +154,7 @@ impl AcpHost for NodeChildAcpHost {
         let manifest = serde_json::json!({
             "name": "echo",
             "agent": {
-                "acpEntrypoint": echo_agent_path().to_string_lossy(),
+                "acpEntrypoint": "echo-agent",
             },
         });
         serde_json::to_vec(&manifest)
@@ -192,6 +197,7 @@ fn acp_core_runs_a_real_session_round_trip_against_the_echo_agent() {
         runtime: AcpRuntimeKind::JavaScript,
         protocol_version: 1,
         cwd: ".".into(),
+        additional_directories: Vec::new(),
         args: Vec::new(),
         env: BTreeMap::new().into_iter().collect(),
         client_capabilities: "{}".into(),

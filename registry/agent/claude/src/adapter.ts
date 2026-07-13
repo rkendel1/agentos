@@ -6,6 +6,8 @@ import {
 	type AuthenticateRequest,
 	type AuthenticateResponse,
 	type CancelNotification,
+	type CloseSessionRequest,
+	type CloseSessionResponse,
 	type InitializeRequest,
 	type InitializeResponse,
 	type NewSessionRequest,
@@ -346,8 +348,10 @@ export class ClaudeQuerySession {
 	// before a tool_use shifts that index. Cleared on each turn terminus.
 	private toolUseBlockIndex = new Map<number, string>();
 	private reader: Promise<void>;
+	private createQuery: () => Query;
 	private closed = false;
 	private cancelled = false;
+	private cancellationBarrier: Promise<void> = Promise.resolve();
 
 	constructor(
 		private readonly conn: AgentSideConnection,
@@ -361,7 +365,7 @@ export class ClaudeQuerySession {
 		traceAdapter(
 			`session_ctor id=${sessionId} cwd=${cwd} mode=${mode} cli=${pathToClaudeCodeExecutable}`,
 		);
-		this.query = queryFactory({
+		this.createQuery = () => queryFactory({
 			prompt: this.promptQueue,
 			options: {
 				canUseTool: this.createPermissionHandler(),
@@ -562,8 +566,9 @@ export class ClaudeQuerySession {
 				tools: { type: "preset", preset: "claude_code" },
 			},
 		});
+		this.query = this.createQuery();
 		this.readyPromise = this.initialize(params);
-		this.reader = this.consume();
+		this.reader = this.consume(this.query);
 	}
 
 	get currentMode(): PermissionMode {
@@ -575,6 +580,7 @@ export class ClaudeQuerySession {
 	}
 
 	async prompt(params: PromptRequest): Promise<PromptResponse> {
+		await this.cancellationBarrier;
 		if (this.closed) {
 			throw new Error("Session is closed");
 		}
@@ -621,11 +627,42 @@ export class ClaudeQuerySession {
 		});
 	}
 
-	async cancel(): Promise<void> {
+	cancel(): Promise<void> {
+		const cancellation = this.cancelCurrentTurn();
+		this.cancellationBarrier = cancellation;
+		return cancellation;
+	}
+
+	private async cancelCurrentTurn(): Promise<void> {
 		if (this.closed) return;
-		this.cancelled = true;
 		await this.readyPromise.catch(() => {});
-		await this.query.interrupt();
+		const turn = this.pendingTurn;
+		if (!turn) return;
+		this.cancelled = true;
+		this.pendingTurn = null;
+		this.activeToolCalls.clear();
+		this.toolUseBlockIndex.clear();
+		this.promptQueue.end();
+		const previousQuery = this.query;
+		// Install the replacement before interrupting the old query. interrupt()
+		// can end its async iterator immediately; consume() must already be able
+		// to identify that iterator as replaced or it closes the entire session.
+		this.promptQueue = new AsyncQueue<SDKUserMessage>();
+		this.mcpServersApplied = false;
+		this.query = this.createQuery();
+		this.reader = this.consume(this.query);
+		try {
+			// interrupt() is the only safe per-turn lifecycle call here. close()
+			// races the SDK iterator's own child cleanup after earlier queued turns
+			// and can issue a second kill for an already-reaped child.
+			await previousQuery.interrupt();
+		} catch (error) {
+			process.stderr.write(
+				`[claude-acp] failed to interrupt cancelled query: ${formatError(error)}\n`,
+			);
+		}
+		this.cancelled = false;
+		turn.resolve({ stopReason: "cancelled" });
 	}
 
 	async setMode(mode: PermissionMode): Promise<void> {
@@ -671,10 +708,11 @@ export class ClaudeQuerySession {
 		traceAdapter(`apply_mcp_done session=${this.sessionId}`);
 	}
 
-	private async consume(): Promise<void> {
+	private async consume(query: Query): Promise<void> {
 		traceAdapter(`consume_start session=${this.sessionId}`);
 		try {
-			for await (const message of this.query) {
+			for await (const message of query) {
+				if (query !== this.query) continue;
 				traceAdapter(
 					`consume_message session=${this.sessionId} type=${String(message.type ?? "")}`,
 				);
@@ -682,6 +720,12 @@ export class ClaudeQuerySession {
 			}
 			traceAdapter(`consume_done session=${this.sessionId}`);
 		} catch (error) {
+			if (query !== this.query) {
+				traceAdapter(
+					`consume_replaced_error session=${this.sessionId} error=${formatError(error)}`,
+				);
+				return;
+			}
 			traceAdapter(
 				`consume_error session=${this.sessionId} error=${formatError(error)}`,
 			);
@@ -694,6 +738,7 @@ export class ClaudeQuerySession {
 			}
 		} finally {
 			traceAdapter(`consume_finally session=${this.sessionId}`);
+			if (query !== this.query) return;
 			// The reader loop has exited — the SDK query stream is done (cleanly or
 			// via error), so this session can never produce another result. Mark it
 			// closed so a subsequent prompt() fails fast via the guard in prompt()
@@ -751,7 +796,7 @@ export class ClaudeQuerySession {
 	}
 
 	private async handleStreamEvent(message: Record<string, unknown>): Promise<void> {
-		if (!this.pendingTurn) return;
+		if (!this.pendingTurn || this.cancelled) return;
 
 		const event = (message.event ?? {}) as Record<string, unknown>;
 		const type = String(event.type ?? "");
@@ -828,7 +873,7 @@ export class ClaudeQuerySession {
 	private async handleAssistantMessage(
 		message: Record<string, unknown>,
 	): Promise<void> {
-		if (!this.pendingTurn) return;
+		if (!this.pendingTurn || this.cancelled) return;
 
 		const content = Array.isArray((message.message as Record<string, unknown>)?.content)
 			? (((message.message as Record<string, unknown>).content ??
@@ -866,7 +911,7 @@ export class ClaudeQuerySession {
 	private async handleToolProgress(
 		message: Record<string, unknown>,
 	): Promise<void> {
-		if (!this.pendingTurn) return;
+		if (!this.pendingTurn || this.cancelled) return;
 
 		const toolUseId = String(message.tool_use_id ?? "");
 		const toolName = String(message.tool_name ?? "tool");
@@ -886,7 +931,7 @@ export class ClaudeQuerySession {
 	private async handleSystemMessage(
 		message: Record<string, unknown>,
 	): Promise<void> {
-		if (!this.pendingTurn) return;
+		if (!this.pendingTurn || this.cancelled) return;
 
 		if (message.subtype === "local_command_output") {
 			await this.emitText(String(message.content ?? ""));
@@ -900,7 +945,7 @@ export class ClaudeQuerySession {
 		const subtype = String(message.subtype ?? "success");
 		const resultText =
 			typeof message.result === "string" ? message.result : undefined;
-		if (resultText && !turn.sawAssistantText) {
+		if (resultText && !turn.sawAssistantText && !this.cancelled) {
 			await this.emitText(resultText);
 		}
 
@@ -1024,7 +1069,8 @@ export class ClaudeQuerySession {
 	}
 }
 
-class ClaudeSdkAgent implements Agent {
+// Exported for focused protocol/lifecycle tests; not a package public API.
+export class ClaudeSdkAgent implements Agent {
 	private sessions = new Map<string, ClaudeQuerySession>();
 
 	constructor(private readonly conn: AgentSideConnection) {
@@ -1049,6 +1095,7 @@ class ClaudeSdkAgent implements Agent {
 				version: "0.1.0",
 			},
 			agentCapabilities: {
+				sessionCapabilities: { close: {} },
 				promptCapabilities: {
 					audio: false,
 					embeddedContext: false,
@@ -1092,6 +1139,16 @@ class ClaudeSdkAgent implements Agent {
 	async cancel(params: CancelNotification): Promise<void> {
 		const session = this.requireSession(params.sessionId);
 		await session.cancel();
+	}
+
+	async closeSession(
+		params: CloseSessionRequest,
+	): Promise<CloseSessionResponse> {
+		const session = this.requireSession(params.sessionId);
+		await session.cancel();
+		session.close();
+		this.sessions.delete(params.sessionId);
+		return {};
 	}
 
 	async setSessionMode(

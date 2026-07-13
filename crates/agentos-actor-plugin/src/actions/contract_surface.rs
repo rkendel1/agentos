@@ -203,9 +203,32 @@ pub const ACTION_CONTRACTS: &[ActionContract] = &[
             "createSession: (c: Ctx, agentType: string, options?: CreateSessionOptions) => Promise<string>;",
     },
     ActionContract {
+        name: "probeAgentConfig",
+        reply_shape: ReplyShape::Array,
+        ts_signature:
+            "probeAgentConfig: (c: Ctx, agentType: string, options?: CreateSessionOptions) => Promise<SessionConfigOption[]>;",
+    },
+    ActionContract {
         name: "sendPrompt",
         reply_shape: ReplyShape::Object(&["response", "text"]),
         ts_signature: "sendPrompt: (c: Ctx, sessionId: string, text: string) => Promise<PromptResult>;",
+    },
+    ActionContract {
+        name: "sendPromptAsync",
+        reply_shape: ReplyShape::Unit,
+        ts_signature: "sendPromptAsync: ( c: Ctx, sessionId: string, text: string, requestId: string, ) => Promise<void>;",
+    },
+    ActionContract {
+        name: "setSessionModel",
+        reply_shape: ReplyShape::Object(&["id", "jsonrpc", "result"]),
+        ts_signature:
+            "setSessionModel: (c: Ctx, sessionId: string, model: string) => Promise<JsonRpcResponse>;",
+    },
+    ActionContract {
+        name: "cancelSession",
+        reply_shape: ReplyShape::Object(&["id", "jsonrpc", "result"]),
+        ts_signature:
+            "cancelSession: (c: Ctx, sessionId: string) => Promise<JsonRpcResponse>;",
     },
     ActionContract {
         name: "closeSession",
@@ -258,6 +281,11 @@ pub const EVENT_CONTRACTS: &[EventContract] = &[
         name: "sessionEvent",
         payload_shape: ReplyShape::Object(&["event", "sessionId"]),
         ts_signature: "sessionEvent: SessionEventPayload;",
+    },
+    EventContract {
+        name: "promptResult",
+        payload_shape: ReplyShape::Object(&["error", "requestId", "result"]),
+        ts_signature: "promptResult: PromptResultEventPayload;",
     },
     EventContract {
         name: "permissionRequest",
@@ -366,9 +394,11 @@ const TYPE_IMPORTS: &[TsImport] = &[
         module: "@rivet-dev/agentos-core",
         names: &[
             "ExecResult",
+            "JsonRpcResponse",
             "PermissionReply",
             "ProcessInfo",
             "ProcessTreeNode",
+            "SessionConfigOption",
             "SpawnedProcessInfo",
             "VirtualStat",
         ],
