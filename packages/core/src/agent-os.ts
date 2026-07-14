@@ -20,9 +20,13 @@ import type {
 	PermissionRequest,
 	PermissionRequestHandler,
 	SessionConfigOption,
+	SessionConfigSelectGroup,
+	SessionConfigSelectOption,
 	SessionEventHandler,
 	SessionInitData,
+	SessionMode,
 	SessionModeState,
+	SessionUsage,
 } from "./agent-session-types.js";
 import { type HostTool, type ToolKit, validateToolkits } from "./host-tools.js";
 import { zodToJsonSchema } from "./host-tools-zod.js";
@@ -62,10 +66,13 @@ export type {
 	PermissionRequest,
 	PermissionRequestHandler,
 	SessionConfigOption,
+	SessionConfigSelectGroup,
+	SessionConfigSelectOption,
 	SessionEventHandler,
 	SessionInitData,
 	SessionMode,
 	SessionModeState,
+	SessionUsage,
 } from "./agent-session-types.js";
 export type {
 	AcpTimeoutErrorData,
@@ -81,6 +88,8 @@ export type { ConnectTerminalOptions } from "./runtime-compat.js";
 const ACP_PROTOCOL_VERSION = 1;
 const ACP_EXTENSION_NAMESPACE = "dev.rivet.agent-os.acp";
 const SHELL_DISPOSE_TIMEOUT_MS = 5_000;
+const MAX_ACP_ADDITIONAL_DIRECTORIES = 128;
+const MAX_ACP_GUEST_PATH_BYTES = 4_096;
 
 function defaultAcpClientCapabilities(): Record<string, unknown> {
 	return {
@@ -89,7 +98,36 @@ function defaultAcpClientCapabilities(): Record<string, unknown> {
 			writeTextFile: true,
 		},
 		terminal: true,
+		session: {
+			configOptions: {
+				boolean: {},
+			},
+		},
 	};
+}
+
+function normalizeAcpAdditionalDirectories(
+	directories: readonly string[] | undefined,
+): string[] {
+	if (!directories) return [];
+	if (directories.length > MAX_ACP_ADDITIONAL_DIRECTORIES) {
+		throw new Error(
+			`ACP additionalDirectories exceeds ${MAX_ACP_ADDITIONAL_DIRECTORIES} entries`,
+		);
+	}
+	return directories.map((directory, index) => {
+		if (!posixPath.isAbsolute(directory)) {
+			throw new Error(
+				`ACP additionalDirectories[${index}] must be an absolute guest path`,
+			);
+		}
+		if (Buffer.byteLength(directory) > MAX_ACP_GUEST_PATH_BYTES) {
+			throw new Error(
+				`ACP additionalDirectories[${index}] exceeds ${MAX_ACP_GUEST_PATH_BYTES} bytes`,
+			);
+		}
+		return posixPath.normalize(directory);
+	});
 }
 
 async function waitForTrackedExitPromises(
@@ -156,7 +194,12 @@ export interface AgentRegistryEntry {
 	adapterEntrypoint: string;
 }
 
-import type { AgentType } from "./types.js";
+import {
+	OPT_AGENTOS_ROOT,
+	type PackageRef,
+	type SoftwarePackageRef,
+	tryReadAgentosPackageManifest,
+} from "./agentos-package.js";
 import { getBaseEnvironment } from "./base-filesystem.js";
 import { CronManager } from "./cron/cron-manager.js";
 import type { ScheduleDriver } from "./cron/schedule-driver.js";
@@ -168,6 +211,7 @@ import type {
 	CronJobInfo,
 	CronJobOptions,
 } from "./cron/types.js";
+import { resolveDefaultSoftware } from "./default-software.js";
 import {
 	type FilesystemEntry,
 	snapshotVirtualFilesystem,
@@ -185,14 +229,7 @@ import {
 	type RootSnapshotExport,
 	type SnapshotLayerHandle,
 } from "./layers.js";
-import { type SoftwareInput, type SoftwareRoot } from "./packages.js";
-import {
-	OPT_AGENTOS_ROOT,
-	type PackageRef,
-	type SoftwarePackageRef,
-	tryReadAgentosPackageManifest,
-} from "./agentos-package.js";
-import { resolveDefaultSoftware } from "./default-software.js";
+import type { SoftwareInput, SoftwareRoot } from "./packages.js";
 import type { PermissionTier } from "./runtime.js";
 import { allowAll, createNodeHostNetworkAdapter } from "./runtime-compat.js";
 import {
@@ -228,6 +265,7 @@ import {
 	type SidecarSessionState,
 	serializeRootFilesystemForSidecar,
 } from "./sidecar/rpc-client.js";
+import type { AgentType } from "./types.js";
 
 export interface AgentOsSharedSidecarOptions {
 	pool?: string;
@@ -296,6 +334,7 @@ interface AgentSessionEntry {
 	closed: boolean;
 	modes: SessionModeState | null;
 	configOptions: SessionConfigOption[];
+	usage: SessionUsage | null;
 	capabilities: AgentCapabilities;
 	agentInfo: AgentInfo | null;
 	eventHandlers: Set<SessionEventSubscriber>;
@@ -305,7 +344,7 @@ interface AgentSessionEntry {
 	 * this session, so a tool-heavy turn does not re-warn on every request.
 	 */
 	warnedNoPermissionHandler: boolean;
-	configOverrides: Map<string, string>;
+	configOverrides: Map<string, string | boolean>;
 	pendingPermissionReplies: Map<
 		string,
 		{
@@ -665,6 +704,8 @@ export interface CreateSessionOptions {
 	env?: Record<string, string>;
 	/** MCP servers to make available to the agent during the session. */
 	mcpServers?: McpServerConfig[];
+	/** Additional absolute guest workspace roots exposed to ACP-capable agents. */
+	additionalDirectories?: string[];
 	/** Skip OS instructions injection entirely (default false). */
 	skipOsInstructions?: boolean;
 	/** Additional instructions appended to the base OS instructions. */
@@ -688,6 +729,10 @@ export interface ResumeSessionOptions {
 	transcriptPath?: string;
 	/** Working directory for the resumed agent session (default `/workspace`). */
 	cwd?: string;
+	/** Additional absolute guest workspace roots for the resumed session. */
+	additionalDirectories?: string[];
+	/** MCP servers to reconnect while resuming the session. */
+	mcpServers?: McpServerConfig[];
 	/** Environment variables to pass to the resumed agent process. */
 	env?: Record<string, string>;
 }
@@ -956,11 +1001,146 @@ function toSessionModes(value: unknown): SessionModeState | null {
 	if (!value || typeof value !== "object" || Array.isArray(value)) {
 		return null;
 	}
-	return value as SessionModeState;
+	const object = value as Record<string, unknown>;
+	if (
+		typeof object.currentModeId !== "string" ||
+		!Array.isArray(object.availableModes)
+	) {
+		return null;
+	}
+	const availableModes = object.availableModes.flatMap((entry) => {
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+		const mode = entry as Record<string, unknown>;
+		if (typeof mode.id !== "string") return [];
+		return [
+			{
+				...mode,
+				id: mode.id,
+				name:
+					typeof mode.name === "string"
+						? mode.name
+						: typeof mode.label === "string"
+							? mode.label
+							: mode.id,
+			} as SessionMode,
+		];
+	});
+	return { currentModeId: object.currentModeId, availableModes };
 }
 
 function toSessionConfigOptions(value: unknown): SessionConfigOption[] {
-	return Array.isArray(value) ? (value as SessionConfigOption[]) : [];
+	if (!Array.isArray(value)) return [];
+	return value.flatMap((entry) => {
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+		const option = entry as Record<string, unknown>;
+		if (typeof option.id !== "string") return [];
+		const base = {
+			...option,
+			id: option.id,
+			name:
+				typeof option.name === "string"
+					? option.name
+					: typeof option.label === "string"
+						? option.label
+						: option.id,
+		};
+		if (option.type === "boolean" || typeof option.currentValue === "boolean") {
+			return [
+				{
+					...base,
+					type: "boolean" as const,
+					currentValue:
+						typeof option.currentValue === "boolean"
+							? option.currentValue
+							: false,
+				} as SessionConfigOption,
+			];
+		}
+		const rawOptions = Array.isArray(option.options)
+			? option.options
+			: Array.isArray(option.allowedValues)
+				? option.allowedValues.map((allowed) => {
+						const item =
+							allowed && typeof allowed === "object" && !Array.isArray(allowed)
+								? (allowed as Record<string, unknown>)
+								: {};
+						return {
+							value: item.id,
+							name: typeof item.label === "string" ? item.label : item.id,
+						};
+					})
+				: [];
+		const options: Array<SessionConfigSelectOption | SessionConfigSelectGroup> =
+			[];
+		for (const raw of rawOptions) {
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+			const item = raw as Record<string, unknown>;
+			if (typeof item.group === "string" && Array.isArray(item.options)) {
+				const children = item.options.flatMap((child) => {
+					if (!child || typeof child !== "object" || Array.isArray(child)) {
+						return [];
+					}
+					const childItem = child as Record<string, unknown>;
+					if (typeof childItem.value !== "string") return [];
+					return [
+						{
+							...childItem,
+							value: childItem.value,
+							name:
+								typeof childItem.name === "string"
+									? childItem.name
+									: childItem.value,
+						} as SessionConfigSelectOption,
+					];
+				});
+				options.push({
+					...item,
+					group: item.group,
+					name: typeof item.name === "string" ? item.name : item.group,
+					options: children,
+				} as SessionConfigSelectGroup);
+				continue;
+			}
+			if (typeof item.value !== "string") continue;
+			options.push({
+				...item,
+				value: item.value,
+				name: typeof item.name === "string" ? item.name : item.value,
+			} as SessionConfigSelectOption);
+		}
+		return [
+			{
+				...base,
+				type: "select" as const,
+				currentValue:
+					typeof option.currentValue === "string" ? option.currentValue : "",
+				options,
+			} as SessionConfigOption,
+		];
+	});
+}
+
+function withSessionConfigValue(
+	option: SessionConfigOption,
+	value: string | boolean,
+): SessionConfigOption {
+	if (option.type === "boolean") {
+		return typeof value === "boolean"
+			? { ...option, currentValue: value }
+			: option;
+	}
+	return typeof value === "string"
+		? { ...option, currentValue: value }
+		: option;
+}
+
+function toSessionUsage(value: unknown): SessionUsage | null {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+	const usage = value as Record<string, unknown>;
+	if (typeof usage.used !== "number" || typeof usage.size !== "number") {
+		return null;
+	}
+	return usage as unknown as SessionUsage;
 }
 
 function toAgentCapabilities(value: unknown): AgentCapabilities {
@@ -993,6 +1173,7 @@ function sessionEntryFromInit(
 		closed: false,
 		modes: initData.modes ?? null,
 		configOptions: initData.configOptions ?? [],
+		usage: null,
 		capabilities: initData.capabilities ?? {},
 		agentInfo: initData.agentInfo ?? null,
 		eventHandlers: new Set(),
@@ -3643,7 +3824,11 @@ export class AgentOs {
 				sessionUpdate === "config_options_update") &&
 			Array.isArray(update.configOptions)
 		) {
-			session.configOptions = update.configOptions as SessionConfigOption[];
+			session.configOptions = toSessionConfigOptions(update.configOptions);
+		}
+
+		if (sessionUpdate === "usage_update") {
+			session.usage = toSessionUsage(update);
 		}
 	}
 
@@ -3853,7 +4038,7 @@ export class AgentOs {
 					: undefined);
 			return override === undefined
 				? option
-				: { ...option, currentValue: override };
+				: withSessionConfigValue(option, override);
 		});
 	}
 
@@ -4062,7 +4247,8 @@ export class AgentOs {
 			if (
 				method === "session/set_config_option" &&
 				typeof params?.configId === "string" &&
-				typeof params?.value === "string"
+				(typeof params?.value === "string" ||
+					typeof params?.value === "boolean")
 			) {
 				const nextValue = params.value;
 				const updatedOption = session.configOptions.find(
@@ -4074,7 +4260,7 @@ export class AgentOs {
 				}
 				session.configOptions = session.configOptions.map((option) =>
 					option.id === params.configId
-						? { ...option, currentValue: nextValue }
+						? withSessionConfigValue(option, nextValue)
 						: option,
 				);
 			}
@@ -4085,13 +4271,13 @@ export class AgentOs {
 	private async _setSessionConfigByCategory(
 		sessionId: string,
 		category: string,
-		value: string,
+		value: string | boolean,
 	): Promise<JsonRpcResponse> {
 		const session = this._requireSession(sessionId);
 		const option = session.configOptions.find(
 			(entry) => entry.category === category,
 		);
-		if (option?.readOnly) {
+		if (option?.readOnly === true) {
 			return this._unsupportedConfigResponse(session.agentType, category);
 		}
 		const response = await this._sendSessionRequest(
@@ -4245,6 +4431,9 @@ export class AgentOs {
 		// skipOsInstructions plus the caller's env.
 		const launchEnv = { ...options?.env };
 		const sessionCwd = options?.cwd ?? "/workspace";
+		const additionalDirectories = normalizeAcpAdditionalDirectories(
+			options?.additionalDirectories,
+		);
 
 		const response = await this._sendAcpRequest({
 			tag: "AcpCreateSessionRequest",
@@ -4254,6 +4443,7 @@ export class AgentOs {
 				args: [],
 				env: new Map(Object.entries(launchEnv)),
 				cwd: sessionCwd,
+				additionalDirectories,
 				mcpServers: JSON.stringify(options?.mcpServers ?? []),
 				protocolVersion: ACP_PROTOCOL_VERSION,
 				clientCapabilities: JSON.stringify(defaultAcpClientCapabilities()),
@@ -4331,6 +4521,9 @@ export class AgentOs {
 		// projected manifest, exactly as createSession does.
 		const sessionCwd = options?.cwd ?? "/workspace";
 		const launchEnv = { ...options?.env };
+		const additionalDirectories = normalizeAcpAdditionalDirectories(
+			options?.additionalDirectories,
+		);
 
 		const response = await this._sendAcpRequest({
 			tag: "AcpResumeSessionRequest",
@@ -4339,6 +4532,8 @@ export class AgentOs {
 				agentType: String(agentType),
 				transcriptPath: options?.transcriptPath ?? null,
 				cwd: sessionCwd,
+				additionalDirectories,
+				mcpServers: JSON.stringify(options?.mcpServers ?? []),
 				env: new Map(Object.entries(launchEnv)),
 			},
 		});
@@ -5232,6 +5427,25 @@ export class AgentOs {
 		return this._setSessionConfigByCategory(sessionId, "thought_level", level);
 	}
 
+	async setSessionConfigOption(
+		sessionId: string,
+		configId: string,
+		value: string | boolean,
+	): Promise<JsonRpcResponse> {
+		const session = this._requireSession(sessionId);
+		const option = session.configOptions.find((entry) => entry.id === configId);
+		if (option?.readOnly === true) {
+			return this._unsupportedConfigResponse(
+				session.agentType,
+				option.category ?? configId,
+			);
+		}
+		return this._sendSessionRequest(sessionId, "session/set_config_option", {
+			configId,
+			value,
+		});
+	}
+
 	getSessionConfigOptions(sessionId: string): SessionConfigOption[] {
 		return [...this._requireSession(sessionId).configOptions];
 	}
@@ -5239,6 +5453,10 @@ export class AgentOs {
 	getSessionCapabilities(sessionId: string): AgentCapabilities | null {
 		const caps = this._requireSession(sessionId).capabilities;
 		return Object.keys(caps).length > 0 ? caps : null;
+	}
+
+	getSessionUsage(sessionId: string): SessionUsage | null {
+		return this._requireSession(sessionId).usage;
 	}
 
 	getSessionAgentInfo(sessionId: string): AgentInfo | null {

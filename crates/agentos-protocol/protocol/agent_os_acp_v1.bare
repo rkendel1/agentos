@@ -13,6 +13,7 @@ type AcpCreateSessionRequest struct {
   agentType: str
   runtime: AcpRuntimeKind
   cwd: str
+  additionalDirectories: list<str>
   args: list<str>
   env: map<str><str>
   protocolVersion: i32
@@ -63,6 +64,8 @@ type AcpResumeSessionRequest struct {
   agentType: str
   transcriptPath: optional<str>
   cwd: str
+  additionalDirectories: list<str>
+  mcpServers: JsonUtf8
   env: map<str><str>
 }
 

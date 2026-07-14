@@ -70,6 +70,7 @@ fn adapter_stderr_and_exit_surface_to_caller() {
             agent_type: String::from("pi"),
             runtime: AcpRuntimeKind::JavaScript,
             cwd: cwd.to_string_lossy().into_owned(),
+            additional_directories: Vec::new(),
             args: Vec::new(),
             env: HashMap::new(),
             protocol_version: i32::from(ACP_PROTOCOL_VERSION),

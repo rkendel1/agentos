@@ -15,6 +15,7 @@ import { setup as rivetkitSetup } from "rivetkit";
 import { type AgentOsActorDefinition, createAgentOS } from "./actor.js";
 import type {
 	AgentOsActorConfigInput,
+	AgentOsActorCreateInput,
 	NativeAgentOsOptions,
 } from "./config.js";
 
@@ -50,6 +51,8 @@ export {
 export {
 	type AgentOsActorConfig,
 	type AgentOsActorConfigInput,
+	type AgentOsActorCreateInput,
+	type AgentOsActorCreateOptions,
 	agentOsActorConfigSchema,
 	type NativeAgentOsOptions,
 	nativeAgentOsOptionsSchema,
@@ -108,9 +111,12 @@ export type AgentOSConfigInput<TConnParams = undefined> = AgentOsOptions & {
 	) => void | Promise<void>;
 };
 
-export function agentOS<TConnParams = undefined>(
+export function agentOS<
+	TConnParams = undefined,
+	TCreateInput = AgentOsActorCreateInput,
+>(
 	config: AgentOSConfigInput<TConnParams> = {},
-): AgentOsActorDefinition<TConnParams> {
+): AgentOsActorDefinition<TConnParams, TCreateInput> {
 	const {
 		preview,
 		actorOptions,
@@ -120,7 +126,7 @@ export function agentOS<TConnParams = undefined>(
 		...options
 	} = config;
 
-	return createAgentOS({
+	return createAgentOS<TConnParams, TCreateInput>({
 		options,
 		actorOptions,
 		preview,

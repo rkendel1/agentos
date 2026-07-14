@@ -110,6 +110,29 @@ the guest — over inventing a softer fallback that hides the failure.
   reason. Fast tests where the configured safeguard fires should stay in the
   default suite.
 
+## Gigacode Performance Investigations
+
+- For cold-start latency, run `gigacode` directly and use the plain
+  `[gigacode]` phase lines and durations mirrored from `daemon.log` while the
+  client waits for provider bootstrap. These startup lines are intentionally
+  human-readable and separate from Pino session logs.
+- Investigate Gigacode latency from its per-session Pino JSONL logs, not by
+  inferring timing from the OpenCode screen or the aggregate `daemon.log`.
+- Logs live at
+  `~/.local/state/gigacode/session-logs/<open-code-session-id>.jsonl` by default,
+  or under `$GIGACODE_STATE_DIR/session-logs/` when that override is set.
+- Reproduce one turn in a fresh session, identify the newest log with
+  `ls -lt ~/.local/state/gigacode/session-logs`, then inspect its ordered
+  `event` and `durationMs` fields with `jq`.
+- Compare `rivet.actor.resolved`, `agentos.session.created`,
+  `agentos.prompt.completed`, `prompt.completed`, `session.idle`, and
+  `agentos.connection.disposed` before optimizing. The actor event measures
+  resolution of the shared per-cwd workspace actor; the ACP event measures the
+  distinct harness session created inside it.
+- Preserve the raw JSONL file when reporting a regression. Use
+  `GIGACODE_LOG_LEVEL` to change the Pino level; performance phase records are
+  emitted at `info`.
+
 ## Version Control
 
 - Commit and PR titles are plain conventional commits with no coding-agent

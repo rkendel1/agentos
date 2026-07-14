@@ -4,7 +4,6 @@
     "acpEntrypoint": "claude-sdk-acp",
     "env": {
       "CLAUDE_AGENT_SDK_CLIENT_APP": "@rivet-dev/agentos",
-      "CLAUDE_CODE_SIMPLE": "1",
       "CLAUDE_CODE_FORCE_AGENT_OS_RIPGREP": "1",
       "CLAUDE_CODE_DEFER_GROWTHBOOK_INIT": "1",
       "CLAUDE_CODE_DISABLE_CWD_PERSIST": "1",

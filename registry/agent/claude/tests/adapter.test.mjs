@@ -14,9 +14,29 @@ after(() => {
 // drive the translation/permission/teardown logic with a fake Claude SDK query
 // and a mock ACP connection — no real SDK, no VM.
 const packageDir = resolvePath(import.meta.dirname, "..");
-const { ClaudeQuerySession } = await import(
+const { ClaudeQuerySession, ClaudeSdkAgent } = await import(
 	resolvePath(packageDir, "dist", "adapter.js")
 );
+
+test("claude advertises and implements stable session/close", async () => {
+	const agent = new ClaudeSdkAgent(makeConn());
+	const capabilities = await agent.initialize({});
+	assert.deepEqual(capabilities.agentCapabilities.sessionCapabilities.close, {});
+	let cancelled = false;
+	let closed = false;
+	agent.sessions.set("s1", {
+		cancel: async () => {
+			cancelled = true;
+		},
+		close: () => {
+			closed = true;
+		},
+	});
+	assert.deepEqual(await agent.closeSession({ sessionId: "s1" }), {});
+	assert.ok(cancelled);
+	assert.ok(closed);
+	assert.equal(agent.sessions.has("s1"), false);
+});
 
 function makeConn(overrides = {}) {
 	let closeConn;
@@ -46,8 +66,9 @@ function makeQuery({ endImmediately = false } = {}) {
 	if (!endImmediately) cleanups.push(stop);
 	return {
 		setMcpServers: async () => {},
-		interrupt: async () => {},
+		interrupt: async () => stop(),
 		setPermissionMode: async () => {},
+		close: () => stop(),
 		async *[Symbol.asyncIterator]() {
 			if (endImmediately) return;
 			await stopped; // ends consume() when drained in `after`
@@ -58,8 +79,10 @@ function makeQuery({ endImmediately = false } = {}) {
 function makeSession({ endImmediately = false, conn } = {}) {
 	const c = conn ?? makeConn();
 	let capturedOptions;
+	let queryCount = 0;
 	const queryFactory = (arg) => {
 		capturedOptions = arg.options;
+		queryCount += 1;
 		return makeQuery({ endImmediately });
 	};
 	const sess = new ClaudeQuerySession(
@@ -71,7 +94,12 @@ function makeSession({ endImmediately = false, conn } = {}) {
 		"/usr/bin/claude",
 		queryFactory,
 	);
-	return { sess, conn: c, getOptions: () => capturedOptions };
+	return {
+		sess,
+		conn: c,
+		getOptions: () => capturedOptions,
+		getQueryCount: () => queryCount,
+	};
 }
 
 // ── Fix #5: input_json_delta maps to the correct tool by content-block index ──
@@ -200,4 +228,33 @@ test("claude #4: once the query stream ends, prompt() fails fast instead of hang
 		/Session is closed/,
 		"a prompt on a dead session must reject promptly, not hang",
 	);
+});
+
+test("claude cancellation rotates the SDK query and accepts a new turn", async () => {
+	const { sess, conn, getQueryCount } = makeSession();
+	let response;
+	sess.pendingTurn = {
+		sawAssistantText: false,
+		sawToolCall: false,
+		resolve(value) {
+			response = value;
+		},
+		reject(error) {
+			throw error;
+		},
+	};
+	await sess.cancel();
+	assert.deepEqual(response, { stopReason: "cancelled" });
+	assert.equal(getQueryCount(), 2, "cancel must replace the busy SDK query");
+	assert.equal(
+		conn.updates.some((update) =>
+			JSON.stringify(update).includes("late text from the cancelled turn"),
+		),
+		false,
+		"cancelled terminal output must not be projected as an assistant reply",
+	);
+	const next = sess.prompt({ prompt: [{ type: "text", text: "next" }] });
+	await new Promise((resolve) => setImmediate(resolve));
+	await sess.handleResult({ type: "result", subtype: "success", result: "next" });
+	assert.deepEqual(await next, { stopReason: "end_turn" });
 });

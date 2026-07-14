@@ -42,6 +42,29 @@ pub(crate) const ACP_PERMISSION_METHOD: &str = "session/request_permission";
 
 /// Maximum in-flight session RPC requests per session.
 const SESSION_PENDING_REQUEST_LIMIT: usize = 1024;
+const MAX_ACP_ADDITIONAL_DIRECTORIES: usize = 128;
+const MAX_ACP_GUEST_PATH_BYTES: usize = 4_096;
+
+fn validate_additional_directories(directories: &[String]) -> Result<(), ClientError> {
+    if directories.len() > MAX_ACP_ADDITIONAL_DIRECTORIES {
+        return Err(ClientError::Sidecar(format!(
+            "ACP additionalDirectories exceeds {MAX_ACP_ADDITIONAL_DIRECTORIES} entries"
+        )));
+    }
+    for (index, directory) in directories.iter().enumerate() {
+        if !directory.starts_with('/') {
+            return Err(ClientError::Sidecar(format!(
+                "ACP additionalDirectories[{index}] must be an absolute guest path"
+            )));
+        }
+        if directory.len() > MAX_ACP_GUEST_PATH_BYTES {
+            return Err(ClientError::Sidecar(format!(
+                "ACP additionalDirectories[{index}] exceeds {MAX_ACP_GUEST_PATH_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(())
+}
 
 pub(crate) struct PermissionRouteRequest {
     pub(crate) session_id: String,
@@ -156,6 +179,8 @@ pub enum McpServerConfig {
 pub struct CreateSessionOptions {
     /// Default `"/workspace"`.
     pub cwd: Option<String>,
+    /// Additional absolute guest workspace roots. Default `[]`.
+    pub additional_directories: Vec<String>,
     pub env: BTreeMap<String, String>,
     /// Default `[]`.
     pub mcp_servers: Vec<McpServerConfig>,
@@ -192,6 +217,10 @@ pub struct ResumeSessionOptions {
     pub transcript_path: Option<String>,
     /// Default `"/workspace"`.
     pub cwd: Option<String>,
+    /// Additional absolute guest workspace roots. Default `[]`.
+    pub additional_directories: Vec<String>,
+    /// MCP servers to reconnect while resuming. Default `[]`.
+    pub mcp_servers: Vec<McpServerConfig>,
     pub env: BTreeMap<String, String>,
 }
 
@@ -202,12 +231,12 @@ pub struct PromptResult {
     pub text: String,
 }
 
-/// A single session mode (`{ id; name?; label?; description?; [k]: unknown }`).
+/// A stable ACP session mode (`{ id; name; description?; _meta? }`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionMode {
     pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    #[serde(default)]
+    pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,9 +248,8 @@ pub struct SessionMode {
 
 /// Session mode state (`{ currentModeId; availableModes }`).
 ///
-/// `currentModeId` and `availableModes` default so a loosely-shaped modes object (one missing either
-/// field) still deserializes and is stored. Mirrors TS `toSessionModes`, which returns ANY non-array
-/// object as `SessionModeState` with no field check.
+/// `currentModeId` and `availableModes` are normalized before deserialization;
+/// malformed entries are skipped and legacy `label` values become stable `name` values.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionModeState {
     #[serde(default, rename = "currentModeId")]
@@ -248,6 +276,10 @@ pub struct SessionConfigOption {
     #[serde(default)]
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -258,7 +290,9 @@ pub struct SessionConfigOption {
         rename = "currentValue",
         skip_serializing_if = "Option::is_none"
     )]
-    pub current_value: Option<String>,
+    pub current_value: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<Value>>,
     #[serde(
         default,
         rename = "allowedValues",
@@ -267,6 +301,10 @@ pub struct SessionConfigOption {
     pub allowed_values: Option<Vec<ConfigAllowedValue>>,
     #[serde(default, rename = "readOnly", skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
+    /// Preserve newer ACP fields such as stable `type` / `name` / `options`
+    /// while older AgentOS callers continue to use the normalized fields above.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 /// Prompt capabilities sub-object.
@@ -289,6 +327,26 @@ pub struct PromptCapabilities {
 /// Agent capabilities (all optional booleans + prompt capabilities + extras).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentCapabilities {
+    #[serde(
+        default,
+        rename = "loadSession",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub load_session: Option<bool>,
+    #[serde(
+        default,
+        rename = "mcpCapabilities",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mcp_capabilities: Option<Value>,
+    #[serde(
+        default,
+        rename = "sessionCapabilities",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_capabilities: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<bool>,
     #[serde(default, rename = "plan_mode", skip_serializing_if = "Option::is_none")]
@@ -357,6 +415,26 @@ pub struct AgentInfo {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Cumulative cost reported by ACP `usage_update`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionCost {
+    pub amount: f64,
+    pub currency: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Context-window and cost state reported by ACP `usage_update`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionUsage {
+    pub used: f64,
+    pub size: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<SessionCost>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -461,7 +539,11 @@ fn permission_reply_wire(reply: PermissionReply) -> &'static str {
 /// every modeled field is `None` and there are no extra keys. `toAgentCapabilities` stores `{}` for
 /// any non-object/empty state, and `getSessionCapabilities` returns `null` for that empty object.
 fn agent_capabilities_is_empty(caps: &AgentCapabilities) -> bool {
-    caps.permissions.is_none()
+    caps.load_session.is_none()
+        && caps.mcp_capabilities.is_none()
+        && caps.session_capabilities.is_none()
+        && caps.auth.is_none()
+        && caps.permissions.is_none()
         && caps.plan_mode.is_none()
         && caps.questions.is_none()
         && caps.tool_calls.is_none()
@@ -522,6 +604,12 @@ fn apply_session_update(entry: &SessionEntry, notification: &JsonRpcNotification
                 .collect();
             *entry.config_options.lock() = parsed;
             apply_synthetic_config_overrides(entry);
+        }
+        Some("usage_update") => {
+            if let Ok(usage) = serde_json::from_value::<SessionUsage>(Value::Object(update.clone()))
+            {
+                *entry.usage.lock() = Some(usage);
+            }
         }
         Some("agent_message_chunk") | None | Some(_) => {}
     }
@@ -644,11 +732,7 @@ const PENDING_METHOD_PREFIX: &str = "__pending_method::";
 /// Apply the local cache mutations of `_syncSessionState`: modes, config options, capabilities,
 /// and agent info from a sidecar [`SessionStateResponse`].
 fn sync_session_state(entry: &SessionEntry, state: &SessionStateResponse) {
-    *entry.modes.lock() = state
-        .modes
-        .as_ref()
-        .filter(|value| value.is_object())
-        .and_then(|value| serde_json::from_value(value.clone()).ok());
+    *entry.modes.lock() = state.modes.as_ref().and_then(normalize_session_modes);
 
     *entry.config_options.lock() = state
         .config_options
@@ -669,6 +753,32 @@ fn sync_session_state(entry: &SessionEntry, state: &SessionStateResponse) {
         .as_ref()
         .filter(|value| value.is_object())
         .and_then(|value| serde_json::from_value(value.clone()).ok());
+}
+
+fn normalize_session_modes(value: &Value) -> Option<SessionModeState> {
+    let object = value.as_object()?;
+    let current_mode_id = object.get("currentModeId")?.as_str()?.to_string();
+    let available_modes = object
+        .get("availableModes")?
+        .as_array()?
+        .iter()
+        .filter_map(|mode| {
+            let mut mode = mode.as_object()?.clone();
+            let id = mode.get("id")?.as_str()?.to_string();
+            let name = mode
+                .get("name")
+                .and_then(Value::as_str)
+                .or_else(|| mode.get("label").and_then(Value::as_str))
+                .unwrap_or(&id)
+                .to_string();
+            mode.insert(String::from("name"), Value::String(name));
+            serde_json::from_value(Value::Object(mode)).ok()
+        })
+        .collect();
+    Some(SessionModeState {
+        current_mode_id,
+        available_modes,
+    })
 }
 
 /// Synthesize the unsupported-config JSON-RPC error response (`-32601`). Mirrors
@@ -983,7 +1093,7 @@ impl AgentOs {
                 .config_overrides
                 .lock()
                 .entry(format!("{PENDING_METHOD_PREFIX}{resolver_id}"))
-                .or_insert_with(|| method.to_string());
+                .or_insert_with(|| Value::String(method.to_string()));
             Ok(())
         })??;
         let mut pending_request_guard =
@@ -1071,12 +1181,12 @@ impl AgentOs {
                 let config_id = params
                     .and_then(|p| p.get("configId"))
                     .and_then(Value::as_str);
-                let value = params.and_then(|p| p.get("value")).and_then(Value::as_str);
+                let value = params.and_then(|p| p.get("value")).cloned();
                 if let (Some(config_id), Some(value)) = (config_id, value) {
                     let mut options = entry.config_options.lock();
                     for option in options.iter_mut() {
                         if option.id == config_id {
-                            option.current_value = Some(value.to_string());
+                            option.current_value = Some(value.clone());
                         }
                     }
                 }
@@ -1165,6 +1275,7 @@ impl AgentOs {
         agent_type: &str,
         options: CreateSessionOptions,
     ) -> Result<SessionId> {
+        validate_additional_directories(&options.additional_directories)?;
         // The client is npm-agnostic: it sends only the agent name. The sidecar
         // resolves the name -> package -> entrypoint/env/launchArgs from the
         // projected `/opt/agentos/<name>/current/agentos-package.json` and spawns.
@@ -1182,6 +1293,7 @@ impl AgentOs {
         let client_capabilities = json!({
             "fs": { "readTextFile": true, "writeTextFile": true },
             "terminal": true,
+            "session": { "configOptions": { "boolean": {} } },
         });
         let tool_reference = build_host_tool_reference(&self.config().tool_kits);
         let additional_instructions =
@@ -1195,6 +1307,7 @@ impl AgentOs {
                     args: Vec::new(),
                     env: env.into_iter().collect(),
                     cwd,
+                    additional_directories: options.additional_directories,
                     mcp_servers: serde_json::to_string(&mcp_servers).map_err(|error| {
                         ClientError::Sidecar(format!("failed to encode MCP servers: {error}"))
                     })?,
@@ -1253,6 +1366,7 @@ impl AgentOs {
             agent_type: agent_type.to_string(),
             modes: parking_lot::Mutex::new(None),
             config_options: parking_lot::Mutex::new(Vec::new()),
+            usage: parking_lot::Mutex::new(None),
             capabilities: parking_lot::Mutex::new(None),
             agent_info: parking_lot::Mutex::new(None),
             config_overrides: parking_lot::Mutex::new(BTreeMap::new()),
@@ -1294,6 +1408,7 @@ impl AgentOs {
         agent_type: &str,
         options: ResumeSessionOptions,
     ) -> Result<ResumeSessionResult> {
+        validate_additional_directories(&options.additional_directories)?;
         // The client is npm-agnostic: it sends only the agent name. The sidecar
         // resolves the name -> package -> entrypoint/env/launchArgs from the
         // projected manifest, exactly as `create_session` does.
@@ -1303,6 +1418,11 @@ impl AgentOs {
             .cwd
             .clone()
             .unwrap_or_else(|| "/workspace".to_string());
+        let mcp_servers: Vec<Value> = options
+            .mcp_servers
+            .iter()
+            .filter_map(|server| serde_json::to_value(server).ok())
+            .collect();
 
         let response = self
             .send_acp_request(AcpRequest::AcpResumeSessionRequest(
@@ -1311,6 +1431,10 @@ impl AgentOs {
                     agent_type: agent_type.to_string(),
                     transcript_path: options.transcript_path.clone(),
                     cwd,
+                    additional_directories: options.additional_directories,
+                    mcp_servers: serde_json::to_string(&mcp_servers).map_err(|error| {
+                        ClientError::Sidecar(format!("failed to encode MCP servers: {error}"))
+                    })?,
                     env: env.into_iter().collect(),
                 },
             ))
@@ -1457,7 +1581,7 @@ impl AgentOs {
                 let overrides = entry.config_overrides.lock();
                 for (key, method) in overrides.iter() {
                     if let Some(id) = key.strip_prefix(PENDING_METHOD_PREFIX) {
-                        if method == "session/prompt" {
+                        if method.as_str() == Some("session/prompt") {
                             if let Ok(id) = id.parse::<i64>() {
                                 prompt_resolver_ids.push(id);
                             }
@@ -1743,10 +1867,48 @@ impl AgentOs {
             .await?)
     }
 
+    /// Set a stable ACP select or boolean configuration option by id.
+    pub async fn set_session_config_option(
+        &self,
+        session_id: &str,
+        config_id: &str,
+        value: Value,
+    ) -> Result<JsonRpcResponse> {
+        let (read_only, category, agent_type) = self.require_session(session_id, |entry| {
+            let options = entry.config_options.lock();
+            let option = options.iter().find(|option| option.id == config_id);
+            (
+                option.and_then(|option| option.read_only).unwrap_or(false),
+                option.and_then(|option| option.category.clone()),
+                entry.agent_type.clone(),
+            )
+        })?;
+        if read_only {
+            return Ok(unsupported_config_response(
+                &agent_type,
+                category.as_deref().unwrap_or(config_id),
+            ));
+        }
+        Ok(self
+            .send_session_request(
+                session_id,
+                "session/set_config_option",
+                Some(json!({ "configId": config_id, "value": value })),
+            )
+            .await?)
+    }
+
     /// Get cached config options (shallow copy).
     pub fn get_session_config_options(&self, session_id: &str) -> Vec<SessionConfigOption> {
         self.require_session(session_id, |entry| entry.config_options.lock().clone())
             .unwrap_or_default()
+    }
+
+    /// Get the most recent stable ACP `usage_update` for this live session.
+    pub fn get_session_usage(&self, session_id: &str) -> Option<SessionUsage> {
+        self.require_session(session_id, |entry| entry.usage.lock().clone())
+            .ok()
+            .flatten()
     }
 
     /// Get cached capabilities. Mirrors `getSessionCapabilities`: returns `null` (`None`) when the
@@ -1953,6 +2115,23 @@ impl AgentOs {
 mod prompt_accumulation_tests {
     use super::*;
 
+    #[test]
+    fn session_modes_normalize_stable_names_and_legacy_labels() {
+        let modes = normalize_session_modes(&json!({
+            "currentModeId": "plan",
+            "availableModes": [
+                { "id": "default", "name": "Default", "_meta": { "source": "test" } },
+                { "id": "plan", "label": "Plan" },
+                { "name": "missing id" },
+            ],
+        }))
+        .expect("valid modes");
+        assert_eq!(modes.available_modes.len(), 2);
+        assert_eq!(modes.available_modes[0].name, "Default");
+        assert_eq!(modes.available_modes[1].name, "Plan");
+        assert_eq!(modes.available_modes[0].extra["_meta"]["source"], "test");
+    }
+
     fn notification(update: Value) -> JsonRpcNotification {
         JsonRpcNotification {
             jsonrpc: "2.0".to_string(),
@@ -2026,6 +2205,7 @@ mod prompt_accumulation_tests {
             agent_type: "pi".to_string(),
             modes: parking_lot::Mutex::new(None),
             config_options: parking_lot::Mutex::new(Vec::new()),
+            usage: parking_lot::Mutex::new(None),
             capabilities: parking_lot::Mutex::new(None),
             agent_info: parking_lot::Mutex::new(None),
             config_overrides: parking_lot::Mutex::new(BTreeMap::new()),

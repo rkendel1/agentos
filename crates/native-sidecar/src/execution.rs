@@ -11249,7 +11249,9 @@ fn host_node_modules_root(path: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod runtime_guest_path_mapping_tests {
-    use super::{host_node_modules_root, javascript_sync_rpc_option_bool};
+    use super::{
+        host_node_modules_root, javascript_sync_rpc_option_bool, mount_config_runtime_path_mapping,
+    };
     use serde_json::json;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};

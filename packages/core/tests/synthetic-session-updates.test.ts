@@ -11,14 +11,25 @@ const sessionState = {
     {
       id: "model",
       category: "model",
-      label: "Model",
+      name: "Model",
+      type: "select",
       currentValue: "gpt-5-codex",
+      options: [{ value: "gpt-5-codex", name: "GPT-5 Codex", _meta: { source: "mock" } }],
     },
     {
       id: "thought_level",
       category: "thought_level",
-      label: "Thought Level",
+      name: "Thought Level",
+      type: "select",
       currentValue: "medium",
+      options: [{ value: "medium", name: "Medium" }, { value: "high", name: "High" }],
+    },
+    {
+      id: "auto_compact",
+      category: "model_config",
+      name: "Auto compact",
+      type: "boolean",
+      currentValue: false,
     },
   ],
 };
@@ -41,6 +52,10 @@ function writeError(id, message, data) {
       ...(data ? { data } : {}),
     },
   }) + "\\n");
+}
+
+function writeNotification(method, params) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\\n");
 }
 
 process.stdin.resume();
@@ -69,26 +84,31 @@ process.stdin.on("data", (chunk) => {
           agentCapabilities: {
             plan_mode: true,
             tool_calls: false,
+            sessionCapabilities: { additionalDirectories: {} },
             promptCapabilities: {},
           },
           modes: {
             currentModeId: sessionState.modeId,
             availableModes: [
-              { id: "default", label: "Default" },
-              { id: "plan", label: "Plan" },
+              { id: "default", name: "Default" },
+              { id: "plan", name: "Plan" },
             ],
           },
           configOptions: sessionState.configOptions,
         });
         break;
       case "session/new":
+        if (JSON.stringify(msg.params?.additionalDirectories) !== JSON.stringify(["/tmp/reference"])) {
+          writeError(msg.id, "additionalDirectories not forwarded");
+          break;
+        }
         writeResponse(msg.id, {
           sessionId: "mock-session-1",
           modes: {
             currentModeId: sessionState.modeId,
             availableModes: [
-              { id: "default", label: "Default" },
-              { id: "plan", label: "Plan" },
+              { id: "default", name: "Default" },
+              { id: "plan", name: "Plan" },
             ],
           },
           configOptions: sessionState.configOptions,
@@ -101,7 +121,7 @@ process.stdin.on("data", (chunk) => {
       case "session/set_config_option": {
         const configId = msg.params?.configId;
         const value = msg.params?.value;
-        if (typeof configId !== "string" || typeof value !== "string") {
+        if (typeof configId !== "string" || (typeof value !== "string" && typeof value !== "boolean")) {
           writeError(msg.id, "invalid config option params");
           break;
         }
@@ -111,6 +131,15 @@ process.stdin.on("data", (chunk) => {
           break;
         }
         option.currentValue = value;
+        writeNotification("session/update", {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: "usage_update",
+            used: 123,
+            size: 4096,
+            cost: { amount: 0.25, currency: "USD", _meta: { source: "mock" } },
+          },
+        });
         writeResponse(msg.id, { configOptions: sessionState.configOptions });
         break;
       }
@@ -142,7 +171,11 @@ describe("synthetic session/update compatibility", () => {
 		let sessionId: string | undefined;
 
 		try {
-			sessionId = (await vm.createSession("synthetic")).sessionId;
+			sessionId = (
+				await vm.createSession("synthetic", {
+					additionalDirectories: ["/tmp/reference"],
+				})
+			).sessionId;
 
 			const receivedEvents: string[] = [];
 			const unsubscribe = vm.onSessionEvent(sessionId, (event) => {
@@ -153,6 +186,7 @@ describe("synthetic session/update compatibility", () => {
 
 			await vm.setSessionModel(sessionId, "gpt-5-codex");
 			await vm.setSessionThoughtLevel(sessionId, "high");
+			await vm.setSessionConfigOption(sessionId, "auto_compact", true);
 			await vm.setSessionMode(sessionId, "plan");
 			await new Promise<void>((resolve) => queueMicrotask(resolve));
 			unsubscribe();
@@ -167,6 +201,19 @@ describe("synthetic session/update compatibility", () => {
 				configOptions.find((option) => option.category === "thought_level")
 					?.currentValue,
 			).toBe("high");
+			expect(
+				configOptions.find((option) => option.id === "auto_compact")
+					?.currentValue,
+			).toBe(true);
+			expect(
+				configOptions.find((option) => option.id === "model")?.options[0]
+					?._meta,
+			).toEqual({ source: "mock" });
+			expect(vm.getSessionUsage(sessionId)).toMatchObject({
+				used: 123,
+				size: 4096,
+				cost: { amount: 0.25, currency: "USD" },
+			});
 
 			expect(
 				receivedEvents.some((event) =>

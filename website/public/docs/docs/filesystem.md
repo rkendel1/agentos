@@ -24,6 +24,18 @@ Use `mountFs()` for a callback-backed JS filesystem driver. The driver must live
 
 The native `agentOS()` actor cannot accept `{ driver }` mounts in config because JS callback objects are not serializable across the native plugin boundary. Use `plugin` mounts there.
 
+### Per-actor options
+
+Native `agentOS()` actors also accept durable Rivet actor creation input. Pass
+`createWithInput: { options: ... }` to `getOrCreate`, or `input: { options: ... }`
+to `create`, to vary mounts, additional instructions, permissions, loopback
+exemptions, allowed Node built-ins, root filesystem, or limits for that actor.
+The public input type is `AgentOsActorCreateInput`.
+
+Creation input follows normal actor semantics: it is applied only when the actor
+is first created, persists with the actor, and is applied again when that actor
+wakes. Software packages and sidecar pool selection remain definition-wide.
+
 ## File operations
 
 These operations are primarily what the agent uses inside the VM, and are also available from the client to seed inputs and read results. For large or read-only inputs (a repo, a dataset), a read-only [host mount](#mounts) is faster than copying files in. Programs that need stdin or live output use exec instead (see [Core](/docs/core)).

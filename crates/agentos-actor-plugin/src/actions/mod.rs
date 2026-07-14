@@ -48,6 +48,10 @@ pub struct Vars {
     /// list exists so VM teardown aborts any still-live pumps. Bounded by the
     /// client's shell registries, not here.
     pub shell_tasks: Vec<JoinHandle<()>>,
+    /// Long-running prompt replies keyed by the client-facing session id. Prompt
+    /// I/O must not occupy the serial action worker, otherwise `cancelSession`
+    /// is queued behind the prompt it needs to interrupt.
+    pub prompt_tasks: HashMap<String, JoinHandle<()>>,
     /// One cron event pump per VM lifetime. It fans `AgentOs::cron_events()` to
     /// actor clients as `cronEvent` broadcasts.
     pub cron_task: Option<JoinHandle<()>>,
@@ -73,6 +77,9 @@ impl Vars {
             task.abort();
         }
         for task in self.shell_tasks.drain(..) {
+            task.abort();
+        }
+        for (_, task) in self.prompt_tasks.drain() {
             task.abort();
         }
         if let Some(task) = self.cron_task.take() {
@@ -203,7 +210,8 @@ pub mod contract {
 
     use agentos_client::{
         AgentExitEvent, CronEvent, CronOverlap, DirEntry, DirEntryType, JsonRpcResponse,
-        ProcessInfo, ProcessStatus, ProcessTreeNode, SpawnHandle, SpawnedProcessInfo, VirtualStat,
+        ProcessInfo, ProcessStatus, ProcessTreeNode, SessionConfigOption, SpawnHandle,
+        SpawnedProcessInfo, VirtualStat,
     };
     use anyhow::{anyhow, Result};
     use ciborium::Value as CborValue;
@@ -270,6 +278,7 @@ pub mod contract {
             "closeShell"
             | "waitShell"
             | "cancelCronJob"
+            | "cancelSession"
             | "closeSession"
             | "getSessionEvents"
             | "expireSignedPreviewUrl" => super::decode_as::<(String,)>(args).map(|_| ()),
@@ -277,12 +286,15 @@ pub mod contract {
                 .map(|_| ())
                 .or_else(|_| super::decode_as::<(u16, String)>(args).map(|_| ())),
             "scheduleCron" => super::decode_as::<(cron::CronJobOptionsDto,)>(args).map(|_| ()),
-            "createSession" => {
+            "createSession" | "probeAgentConfig" => {
                 super::decode_as::<(String, Option<session::CreateSessionOptionsDto>)>(args)
                     .map(|_| ())
                     .or_else(|_| super::decode_as::<(String,)>(args).map(|_| ()))
             }
-            "sendPrompt" => super::decode_as::<(String, String)>(args).map(|_| ()),
+            "sendPrompt" | "setSessionModel" => {
+                super::decode_as::<(String, String)>(args).map(|_| ())
+            }
+            "sendPromptAsync" => super::decode_as::<(String, String, String)>(args).map(|_| ()),
             "respondPermission" => super::decode_as::<(String, String, String)>(args).map(|_| ()),
             "createSignedPreviewUrl" => super::decode_as::<(u16, u64)>(args).map(|_| ()),
             other => Err(anyhow!("unknown action {other}")),
@@ -301,6 +313,7 @@ pub mod contract {
             | "closeShell"
             | "waitShell"
             | "cancelCronJob"
+            | "cancelSession"
             | "closeSession"
             | "getSessionEvents"
             | "expireSignedPreviewUrl" => {
@@ -348,11 +361,13 @@ pub mod contract {
             "scheduleCron" => vec![
                 json!([{ "id": "job-1", "schedule": "* * * * *", "action": { "type": "exec", "command": "echo", "args": ["hi"] }, "overlap": "skip" }]),
             ],
-            "createSession" => vec![
+            "createSession" | "probeAgentConfig" => vec![
                 json!(["default"]),
                 json!(["default", { "cwd": "/workspace", "env": { "A": "B" }, "skipOsInstructions": true, "additionalInstructions": "test" }]),
             ],
             "sendPrompt" => vec![json!(["session-1", "hello"])],
+            "sendPromptAsync" => vec![json!(["session-1", "hello", "request-1"])],
+            "setSessionModel" => vec![json!(["session-1", "provider/model-1"])],
             "respondPermission" => vec![json!(["session-1", "permission-1", "once"])],
             "createSignedPreviewUrl" => vec![json!([3000, 60])],
             other => return Err(anyhow!("unknown action {other}")),
@@ -375,6 +390,7 @@ pub mod contract {
             | "closeShell"
             | "waitShell"
             | "cancelCronJob"
+            | "cancelSession"
             | "closeSession"
             | "getSessionEvents"
             | "expireSignedPreviewUrl" => {
@@ -430,10 +446,20 @@ pub mod contract {
                 "cron job requires a schedule/action shape",
                 json!([{ "id": "job-1" }]),
             )],
-            "createSession" => vec![("agent type must be a string", json!([42]))],
+            "createSession" | "probeAgentConfig" => {
+                vec![("agent type must be a string", json!([42]))]
+            }
             "sendPrompt" => vec![(
                 "prompt must be a string",
                 json!(["session-1", { "text": "hello" }]),
+            )],
+            "sendPromptAsync" => vec![(
+                "request id must be a string",
+                json!(["session-1", "hello", 42]),
+            )],
+            "setSessionModel" => vec![(
+                "model must be a string",
+                json!(["session-1", { "model": "provider/model-1" }]),
             )],
             "respondPermission" => vec![(
                 "permission response must be a string",
@@ -465,6 +491,7 @@ pub mod contract {
             | "resizeShell"
             | "closeShell"
             | "cancelCronJob"
+            | "sendPromptAsync"
             | "closeSession"
             | "respondPermission"
             | "expireSignedPreviewUrl" => encode(&()),
@@ -541,6 +568,19 @@ pub mod contract {
                 next_run: Some(2.0),
             }]),
             "createSession" => encode_create_session_reply("session-1"),
+            "probeAgentConfig" => encode(&vec![SessionConfigOption {
+                id: "model".to_owned(),
+                name: Some("Model".to_owned()),
+                kind: Some("select".to_owned()),
+                category: Some("model".to_owned()),
+                label: Some("Model".to_owned()),
+                description: None,
+                current_value: Some(json!("default")),
+                options: Some(Vec::new()),
+                allowed_values: None,
+                read_only: None,
+                extra: BTreeMap::new(),
+            }]),
             "sendPrompt" => encode(&session::PromptResultDto {
                 response: JsonRpcResponse {
                     jsonrpc: "2.0".to_owned(),
@@ -549,6 +589,18 @@ pub mod contract {
                     error: None,
                 },
                 text: "hello".to_owned(),
+            }),
+            "setSessionModel" => encode(&JsonRpcResponse {
+                jsonrpc: "2.0".to_owned(),
+                id: None,
+                result: Some(json!({ "configOptions": [] })),
+                error: None,
+            }),
+            "cancelSession" => encode(&JsonRpcResponse {
+                jsonrpc: "2.0".to_owned(),
+                id: None,
+                result: Some(json!({ "cancelled": true })),
+                error: None,
             }),
             "listPersistedSessions" => encode(&vec![session::PersistedSessionDto {
                 session_id: "session-1".to_owned(),
@@ -590,6 +642,18 @@ pub mod contract {
                 "session-1",
                 &json!({ "jsonrpc": "2.0", "method": "session/update", "params": {} }),
             ),
+            "promptResult" => {
+                let result = session::PromptResultDto {
+                    response: JsonRpcResponse {
+                        jsonrpc: "2.0".to_owned(),
+                        id: None,
+                        result: Some(json!({ "stopReason": "end_turn" })),
+                        error: None,
+                    },
+                    text: "hello".to_owned(),
+                };
+                session::encode_prompt_result_event("request-1", Some(&result), None)
+            }
             "permissionRequest" => session::encode_permission_request_event(
                 "session-1",
                 "permission-1",
@@ -941,13 +1005,142 @@ pub(crate) async fn dispatch(
                 Err(error) => reply_err(host, token, error),
             }
         }
+        "probeAgentConfig" => {
+            let decoded = decode_as::<(String, Option<session::CreateSessionOptionsDto>)>(args)
+                .map(|(agent_type, options)| (agent_type, options.unwrap_or_default()))
+                .or_else(|_| {
+                    decode_as::<(String,)>(args).map(|(agent_type,)| {
+                        (agent_type, session::CreateSessionOptionsDto::default())
+                    })
+                });
+            match decoded {
+                Ok((agent_type, options)) => {
+                    match session::probe_agent_config(vm, &agent_type, options).await {
+                        Ok(config_options) => reply_ok(host, token, &config_options),
+                        Err(error) => {
+                            tracing::error!(?error, agent_type, "probe_agent_config failed");
+                            reply_err(host, token, error)
+                        }
+                    }
+                }
+                Err(error) => reply_err(host, token, error),
+            }
+        }
         "sendPrompt" => match decode_as::<(String, String)>(args) {
             Ok((session_id, text)) => {
-                match session::send_prompt(host, vm, vars, &session_id, &text).await {
-                    Ok(result) => reply_ok(host, token, &result),
+                vars.prompt_tasks.retain(|_, task| !task.is_finished());
+                if vars.prompt_tasks.contains_key(&session_id) {
+                    reply_err(
+                        host,
+                        token,
+                        anyhow::anyhow!(
+							"session {session_id} already has an in-flight prompt; wait for it to finish or cancel it"
+						),
+                    );
+                } else if vars.prompt_tasks.len() >= 128 {
+                    reply_err(
+						host,
+						token,
+						anyhow::anyhow!(
+							"actor reached the 128 in-flight prompt limit; wait for work to finish or create another actor"
+						),
+					);
+                } else {
+                    match session::prepare_prompt(host, vm, vars, &session_id, &text).await {
+                        Ok(live_session_id) => {
+                            let host = host.clone();
+                            let vm = vm.clone();
+                            let task = tokio::spawn(async move {
+                                match session::send_prepared_prompt(&vm, &live_session_id, &text)
+                                    .await
+                                {
+                                    Ok(result) => reply_ok(&host, token, &result),
+                                    Err(error) => reply_err(&host, token, error),
+                                }
+                            });
+                            vars.prompt_tasks.insert(session_id, task);
+                        }
+                        Err(error) => reply_err(host, token, error),
+                    }
+                }
+            }
+            Err(error) => reply_err(host, token, error),
+        },
+        "sendPromptAsync" => match decode_as::<(String, String, String)>(args) {
+            Ok((session_id, text, request_id)) => {
+                vars.prompt_tasks.retain(|_, task| !task.is_finished());
+                if vars.prompt_tasks.contains_key(&session_id) {
+                    reply_err(
+                        host,
+                        token,
+                        anyhow::anyhow!(
+                            "session {session_id} already has an in-flight prompt; wait for it to finish or cancel it"
+                        ),
+                    );
+                } else if vars.prompt_tasks.len() >= 128 {
+                    reply_err(
+                        host,
+                        token,
+                        anyhow::anyhow!(
+                            "actor reached the 128 in-flight prompt limit; wait for work to finish or create another actor"
+                        ),
+                    );
+                } else {
+                    match session::prepare_prompt(host, vm, vars, &session_id, &text).await {
+                        Ok(live_session_id) => {
+                            let task_host = host.clone();
+                            let vm = vm.clone();
+                            let task = tokio::spawn(async move {
+                                let outcome =
+                                    session::send_prepared_prompt(&vm, &live_session_id, &text)
+                                        .await;
+                                let encoded = match &outcome {
+                                    Ok(result) => session::encode_prompt_result_event(
+                                        &request_id,
+                                        Some(result),
+                                        None,
+                                    ),
+                                    Err(error) => session::encode_prompt_result_event(
+                                        &request_id,
+                                        None,
+                                        Some(&format!("{error:#}")),
+                                    ),
+                                };
+                                match encoded {
+                                    Ok(bytes) => {
+                                        let _ =
+                                            task_host.broadcast(b"promptResult".to_vec(), bytes);
+                                    }
+                                    Err(error) => tracing::warn!(
+                                        ?error,
+                                        request_id,
+                                        "failed to encode prompt result broadcast"
+                                    ),
+                                }
+                            });
+                            vars.prompt_tasks.insert(session_id, task);
+                            reply_ok(host, token, &());
+                        }
+                        Err(error) => reply_err(host, token, error),
+                    }
+                }
+            }
+            Err(error) => reply_err(host, token, error),
+        },
+        "setSessionModel" => match decode_as::<(String, String)>(args) {
+            Ok((session_id, model)) => {
+                match session::set_session_model(vm, vars, &session_id, &model).await {
+                    Ok(response) => reply_ok(host, token, &response),
                     Err(error) => reply_err(host, token, error),
                 }
             }
+            Err(error) => reply_err(host, token, error),
+        },
+        "cancelSession" => match decode_as::<(String,)>(args) {
+            Ok((session_id,)) => match session::cancel_session(vm, vars, &session_id).await {
+                Ok(response) => reply_ok(host, token, &response),
+                Err(error) => reply_err(host, token, error),
+            },
             Err(error) => reply_err(host, token, error),
         },
         "closeSession" => match decode_as::<(String,)>(args) {

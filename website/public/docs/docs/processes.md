@@ -21,3 +21,10 @@ Send input to a running process.
 ## Interactive shells
 
 Open an interactive shell with PTY support. Shell data is streamed via `shellData` events.
+
+### Attach a shell to a Node terminal
+
+The Node-specific `@rivet-dev/agentos/node` entrypoint attaches an actor's PTY
+shell to the current process terminal. It forwards stdin and output, enables raw
+mode, propagates terminal resizes, restores terminal state, and returns the guest
+exit code.

@@ -32,6 +32,12 @@ export interface SessionEventPayload {
 	event: JsonRpcNotification;
 }
 
+export interface PromptResultEventPayload {
+	requestId: string;
+	result: PromptResult | null;
+	error: string | null;
+}
+
 export interface PermissionRequestPayload {
 	sessionId: string;
 	request: PermissionRequest;
@@ -82,6 +88,7 @@ export interface CronEventPayload {
 
 export interface AgentOsEvents {
 	sessionEvent: SessionEventPayload;
+	promptResult: PromptResultEventPayload;
 	permissionRequest: PermissionRequestPayload;
 	agentCrashed: AgentCrashedPayload;
 	vmBooted: VmBootedPayload;

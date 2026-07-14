@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::host_ctx::HostCtx;
 use agentos_client::{
     AgentExitEvent, AgentOs, CreateSessionOptions, JsonRpcResponse, PermissionReply,
+    ResumeSessionOptions,
 };
 use anyhow::{anyhow, Result};
 use futures::StreamExt;
@@ -25,7 +26,7 @@ use crate::persistence::{
 };
 
 /// Options object for `createSession(agentType, options?)`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateSessionOptionsDto {
     #[serde(default)]
@@ -44,6 +45,26 @@ pub struct CreateSessionOptionsDto {
 pub struct PromptResultDto {
     pub response: JsonRpcResponse,
     pub text: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PromptResultEventDto<'a> {
+    request_id: &'a str,
+    result: Option<&'a PromptResultDto>,
+    error: Option<&'a str>,
+}
+
+pub(crate) fn encode_prompt_result_event(
+    request_id: &str,
+    result: Option<&PromptResultDto>,
+    error: Option<&str>,
+) -> Result<Vec<u8>> {
+    super::encode_event_arg(&PromptResultEventDto {
+        request_id,
+        result,
+        error,
+    })
 }
 
 /// One row of `listPersistedSessions`.
@@ -69,6 +90,28 @@ pub struct PersistedSessionEventDto {
     /// The stored ACP JSON-RPC notification, parsed back to JSON.
     pub event: JsonValue,
     pub created_at: f64,
+}
+
+/// Start an ACP session only long enough to inspect its configuration options.
+/// Unlike `create_session`, this does not persist metadata or expose the probe
+/// through `listPersistedSessions`.
+pub async fn probe_agent_config(
+    vm: &AgentOs,
+    agent_type: &str,
+    dto: CreateSessionOptionsDto,
+) -> Result<Vec<agentos_client::SessionConfigOption>> {
+    let options = CreateSessionOptions {
+        cwd: dto.cwd,
+        env: dto.env,
+        skip_os_instructions: dto.skip_os_instructions,
+        additional_instructions: dto.additional_instructions,
+        ..CreateSessionOptions::default()
+    };
+    let session_id = vm.create_session(agent_type, options).await?.session_id;
+    let config_options = vm.get_session_config_options(&session_id);
+    vm.close_session(&session_id)
+        .map_err(|error| anyhow!(error))?;
+    Ok(config_options)
 }
 
 fn now_ms() -> i64 {
@@ -370,6 +413,11 @@ pub async fn create_session(
         additional_instructions: dto.additional_instructions,
         ..CreateSessionOptions::default()
     };
+    let resume_cwd = options
+        .cwd
+        .clone()
+        .unwrap_or_else(|| "/workspace".to_owned());
+    let resume_env = serde_json::to_string(&options.env)?;
     let session_id = vm.create_session(agent_type, options).await?.session_id;
     // Persist session metadata so the set of sessions survives sleep/wake. Capture the REAL
     // agent capabilities + info (not a `"{}"` placeholder) so the resume path can capability-gate
@@ -394,6 +442,13 @@ pub async fn create_session(
             agent_info.map(JsonValue::String).unwrap_or(JsonValue::Null),
             json!(now_ms()),
         ],
+    )
+    .await?;
+    run_stmt(
+        ctx,
+        "INSERT OR REPLACE INTO agent_os_session_launch (session_id, cwd, env) \
+		 VALUES (?, ?, ?)",
+        &[json!(session_id), json!(resume_cwd), json!(resume_env)],
     )
     .await?;
     // At create time `external == live`; capture every `session/update` for this
@@ -437,13 +492,13 @@ pub(crate) fn encode_agent_crashed_event(
     encode_agent_crashed_event_value(external_session_id, event)
 }
 
-pub async fn send_prompt(
+pub async fn prepare_prompt(
     ctx: &HostCtx,
     vm: &AgentOs,
     vars: &mut Vars,
     session_id: &str,
     text: &str,
-) -> Result<PromptResultDto> {
+) -> Result<String> {
     // Lazy-resume trigger (spec §8): a prompt for a session that is persisted in
     // `agent_os_sessions` but absent from `Vars.live_sessions` means the VM was
     // recreated since the session was last live — resume it before forwarding.
@@ -471,13 +526,52 @@ pub async fn send_prompt(
         tracing::warn!(?error, session_id, "failed to persist user_prompt event");
     }
 
-    // Forward to the live id (== external for native/not-yet-resumed sessions).
-    let live_session_id = vars.live_id(session_id).to_owned();
+    Ok(vars.live_id(session_id).to_owned())
+}
+
+pub async fn send_prepared_prompt(
+    vm: &AgentOs,
+    live_session_id: &str,
+    text: &str,
+) -> Result<PromptResultDto> {
     let result = vm.prompt(&live_session_id, text).await?;
     Ok(PromptResultDto {
         response: result.response,
         text: result.text,
     })
+}
+
+pub async fn set_session_model(
+    vm: &AgentOs,
+    vars: &Vars,
+    session_id: &str,
+    model: &str,
+) -> Result<JsonRpcResponse> {
+    let live_session_id = vars.live_id(session_id);
+    vm.set_session_model(live_session_id, model)
+        .await
+        .map_err(|error| anyhow!(error))
+}
+
+pub async fn cancel_session(
+    vm: &AgentOs,
+    vars: &mut Vars,
+    session_id: &str,
+) -> Result<JsonRpcResponse> {
+    let live_session_id = vars.live_id(session_id).to_owned();
+    // Drop the actor-side prompt future before sending the real cancel. If the
+    // prompt task remains alive, AgentOs::cancel_session resolves that local
+    // prompt and sends session/cancel in a detached fallback task. The actor
+    // action then observes only the synthetic result while the real cancel can
+    // remain queued behind an unowned prompt response. Aborting first leaves no
+    // local prompt resolver, so this call owns the single real ACP cancellation
+    // request through completion.
+    if let Some(prompt_task) = vars.prompt_tasks.remove(session_id) {
+        prompt_task.abort();
+    }
+    vm.cancel_session(&live_session_id)
+        .await
+        .map_err(|error| anyhow!(error))
 }
 
 pub async fn close_session(
@@ -507,6 +601,12 @@ pub async fn close_session(
     run_stmt(
         ctx,
         "DELETE FROM agent_os_session_events WHERE session_id = ?",
+        &[json!(session_id)],
+    )
+    .await?;
+    run_stmt(
+        ctx,
+        "DELETE FROM agent_os_session_launch WHERE session_id = ?",
         &[json!(session_id)],
     )
     .await?;
@@ -614,15 +714,18 @@ async fn session_is_persisted(ctx: &HostCtx, external_session_id: &str) -> Resul
     Ok(!rows.is_empty())
 }
 
-/// Read the persisted `(agent_type, capabilities)` for a session from the
-/// registry, returning the parsed capabilities JSON (`{}` if absent/unparsable).
+/// Read the persisted agent and launch configuration for a session. Sessions
+/// created before launch persistence was added fall back to the client defaults.
 async fn read_session_registry(
     ctx: &HostCtx,
     external_session_id: &str,
-) -> Result<(String, JsonValue)> {
+) -> Result<(String, JsonValue, Option<String>, BTreeMap<String, String>)> {
     let rows = query_rows(
         ctx,
-        "SELECT agent_type, capabilities FROM agent_os_sessions WHERE session_id = ? LIMIT 1",
+        "SELECT s.agent_type, s.capabilities, l.cwd, l.env \
+		 FROM agent_os_sessions s \
+		 LEFT JOIN agent_os_session_launch l ON l.session_id = s.session_id \
+		 WHERE s.session_id = ? LIMIT 1",
         &[json!(external_session_id)],
     )
     .await?;
@@ -640,7 +743,16 @@ async fn read_session_registry(
         .and_then(|v| v.as_str())
         .and_then(|raw| serde_json::from_str::<JsonValue>(raw).ok())
         .unwrap_or_else(|| json!({}));
-    Ok((agent_type, capabilities))
+    let cwd = row
+        .get("cwd")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned);
+    let env = row
+        .get("env")
+        .and_then(|value| value.as_str())
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(raw).ok())
+        .unwrap_or_default();
+    Ok((agent_type, capabilities, cwd, env))
 }
 
 /// Resume a persisted-but-not-live session in the freshly recreated VM
@@ -661,39 +773,43 @@ pub async fn resume_session(
     vars: &mut Vars,
     external_session_id: &str,
 ) -> Result<()> {
-    let (agent_type, _capabilities) = read_session_registry(ctx, external_session_id).await?;
+    let (agent_type, _capabilities, cwd, env) =
+        read_session_registry(ctx, external_session_id).await?;
 
     // Disposable on-demand render of the canonical event log; handed to the
     // sidecar so a fallback agent can read prior context with its file tools.
     let transcript_path = reconstruct_transcript_to_file(ctx, external_session_id).await?;
 
     // Call the sidecar resume orchestration through the client. The contract is
-    // `AcpResumeSessionRequest { sessionId, agentType, transcriptPath?, cwd, env }`
+    // `AcpResumeSessionRequest { sessionId, agentType, transcriptPath?, cwd,
+    // additionalDirectories, mcpServers, env }`
     // (spec §6); it returns the live session id (== external for the native tier,
     // a new id for the `session/new` fallback). The actor records the remap.
     //
-    // TODO(session-resume): the `agentos_client::AgentOs::resume_session` method
-    // is being implemented in parallel against the same spec §6 contract and is
-    // not present in the pinned client yet. Once it lands, replace the error
-    // below with the real call + remap:
-    //
-    //     let live_session_id = vm
-    //         .resume_session(external_session_id, &agent_type, Some(&transcript_path))
-    //         .await?
-    //         .session_id;
-    //     // The remap lives SOLELY in the actor (spec §3): record external -> live
-    //     // and capture the live session's events under the stable external id.
-    //     vars.live_sessions
-    //         .insert(external_session_id.to_owned(), live_session_id.clone());
-    //     spawn_event_capture(ctx, vm, vars, external_session_id, &live_session_id);
-    //     return Ok(());
-    let _ = (&agent_type, vm, vars);
-    Err(anyhow!(
-        "resume_session: client `resume_session` not yet available \
-		 (transcript reconstructed at {transcript_path}); blocked on the \
-		 parallel sidecar/client implementation of the spec §6 \
-		 AcpResumeSessionRequest contract"
-    ))
+    let resumed = vm
+        .resume_session(
+            external_session_id,
+            &agent_type,
+            ResumeSessionOptions {
+                transcript_path: Some(transcript_path),
+                cwd,
+                additional_directories: Vec::new(),
+                mcp_servers: Vec::new(),
+                env,
+            },
+        )
+        .await?;
+    let live_session_id = resumed.session_id;
+
+    // The remap lives solely in the actor (spec §3). All live event sources are
+    // reattached to the new live id while retaining the stable external id seen
+    // by RivetKit clients and durable storage.
+    vars.live_sessions
+        .insert(external_session_id.to_owned(), live_session_id.clone());
+    spawn_event_capture(ctx, vm, vars, external_session_id, &live_session_id);
+    spawn_permission_pump(ctx, vm, vars, external_session_id, &live_session_id);
+    spawn_exit_capture(ctx, vm, vars, external_session_id, &live_session_id);
+    Ok(())
 }
 
 #[cfg(test)]

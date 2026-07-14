@@ -113,6 +113,7 @@ export type AcpCreateSessionRequest = {
     readonly agentType: string
     readonly runtime: AcpRuntimeKind
     readonly cwd: string
+    readonly additionalDirectories: readonly string[]
     readonly args: readonly string[]
     readonly env: ReadonlyMap<string, string>
     readonly protocolVersion: i32
@@ -127,6 +128,7 @@ export function readAcpCreateSessionRequest(bc: bare.ByteCursor): AcpCreateSessi
         agentType: bare.readString(bc),
         runtime: readAcpRuntimeKind(bc),
         cwd: bare.readString(bc),
+        additionalDirectories: read0(bc),
         args: read0(bc),
         env: read1(bc),
         protocolVersion: bare.readI32(bc),
@@ -141,6 +143,7 @@ export function writeAcpCreateSessionRequest(bc: bare.ByteCursor, x: AcpCreateSe
     bare.writeString(bc, x.agentType)
     writeAcpRuntimeKind(bc, x.runtime)
     bare.writeString(bc, x.cwd)
+    write0(bc, x.additionalDirectories)
     write0(bc, x.args)
     write1(bc, x.env)
     bare.writeI32(bc, x.protocolVersion)
@@ -293,6 +296,8 @@ export type AcpResumeSessionRequest = {
     readonly agentType: string
     readonly transcriptPath: string | null
     readonly cwd: string
+    readonly additionalDirectories: readonly string[]
+    readonly mcpServers: JsonUtf8
     readonly env: ReadonlyMap<string, string>
 }
 
@@ -302,6 +307,8 @@ export function readAcpResumeSessionRequest(bc: bare.ByteCursor): AcpResumeSessi
         agentType: bare.readString(bc),
         transcriptPath: read2(bc),
         cwd: bare.readString(bc),
+        additionalDirectories: read0(bc),
+        mcpServers: readJsonUtf8(bc),
         env: read1(bc),
     }
 }
@@ -311,6 +318,8 @@ export function writeAcpResumeSessionRequest(bc: bare.ByteCursor, x: AcpResumeSe
     bare.writeString(bc, x.agentType)
     write2(bc, x.transcriptPath)
     bare.writeString(bc, x.cwd)
+    write0(bc, x.additionalDirectories)
+    writeJsonUtf8(bc, x.mcpServers)
     write1(bc, x.env)
 }
 
