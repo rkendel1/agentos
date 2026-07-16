@@ -429,14 +429,35 @@ describe.sequential("@rivet-dev/agentos actor plugin package bridge", () => {
 		}));
 
 		expect(calls.map((call) => call.name).sort()).toEqual([
+			"cancelPrompt",
+			"closeSession",
+			"closeShell",
+			"createSession",
+			"createSignedPreviewUrl",
+			"deleteFile",
+			"expireSignedPreviewUrl",
+			"getRuntimeHealth",
 			"getSessionEvents",
+			"killProcess",
 			"listMounts",
+			"listPendingPermissions",
 			"listPersistedSessions",
 			"listProcesses",
+			"listSessions",
 			"listSoftware",
+			"mkdir",
+			"move",
+			"openShell",
+			"processTree",
 			"readFile",
 			"readdirEntries",
+			"resizeShell",
+			"respondPermission",
+			"sendPrompt",
 			"stat",
+			"stopProcess",
+			"writeFile",
+			"writeShell",
 		]);
 		for (const call of calls) {
 			expect(declared.has(call.name), `${call.name} is declared`).toBe(true);
@@ -447,6 +468,29 @@ describe.sequential("@rivet-dev/agentos actor plugin package bridge", () => {
 		expect(calls.find((call) => call.name === "getSessionEvents")?.args).toBe(
 			"sessionId",
 		);
+	});
+
+	test("inspector tab registry matches the actor tab config", () => {
+		// Tab ids live in two places that must agree: the iframe app's TABS
+		// registry (main.tsx) and the actor's inspector config (actor.ts). A tab
+		// registered in only one renders "Unknown inspector tab" or never appears.
+		const mainSource = readFileSync(
+			join(repoRoot, "packages", "agentos", "src", "inspector-tabs", "main.tsx"),
+			"utf8",
+		);
+		const actorSource = readFileSync(
+			join(repoRoot, "packages", "agentos", "src", "actor.ts"),
+			"utf8",
+		);
+		// TABS entries are the only top-of-file `\t<id>: () =>` lines in main.tsx.
+		const registryIds = [...mainSource.matchAll(/^\t([a-zA-Z]+): \(\) =>$/gm)].map(
+			(match) => match[1],
+		);
+		const configIds = [...actorSource.matchAll(/\bid: "([a-zA-Z]+)",\s*\n\s*label:/g)].map(
+			(match) => match[1],
+		);
+		expect(registryIds.length).toBeGreaterThan(0);
+		expect([...configIds].sort()).toEqual([...registryIds].sort());
 	});
 
 	test("buildConfigJson keeps software descriptors pointed at package roots", () => {
@@ -556,7 +600,9 @@ describe.sequential("@rivet-dev/agentos actor plugin package bridge", () => {
 			use: {
 				os: agentOS({
 					defaultSoftware: false,
-					software: [],
+					// The shell round-trip below needs a real `sh`; common is the
+					// sh + coreutils bundle and resolves from the local registry.
+					software: [common],
 					permissions: {
 						fs: "allow",
 						network: "allow",
@@ -657,6 +703,57 @@ describe.sequential("@rivet-dev/agentos actor plugin package bridge", () => {
 				"direct actor-id readFile",
 			);
 			expect(bytesToString(directContent)).toBe("hello actor id");
+
+			// Shell round-trip: command stdout must arrive on the `shellData`
+			// broadcast — the inspector terminal renders from exactly this
+			// stream. The marker is computed by the shell so the PTY echo of
+			// the typed input cannot satisfy the assertion.
+			const shellOutput: string[] = [];
+			const unsubscribe = (
+				conn as unknown as {
+					on: (name: string, cb: (payload: unknown) => void) => () => void;
+				}
+			).on("shellData", (payload) => {
+				const p = payload as { data?: unknown } | undefined;
+				if (p?.data !== undefined) shellOutput.push(bytesToString(p.data));
+			});
+			try {
+				// Non-interactive on purpose: an interactive `sh` prompt probes
+				// the cursor position (DSR, ESC[6n) and hangs without a terminal
+				// answering — xterm.js does in the real inspector, this test does
+				// not. `sh -c` prints and exits without prompting.
+				const { shellId } = (await waitForPromise(
+					handle.action({
+						name: "openShell",
+						args: [
+							{
+								command: "sh",
+								args: ["-c", "echo shell-roundtrip-$((40+2))"],
+								cols: 80,
+								rows: 24,
+							},
+						],
+					}),
+					30_000,
+					"openShell",
+				)) as { shellId: string };
+				const exitCode = await waitForPromise(
+					handle.action({ name: "waitShell", args: [shellId] }),
+					30_000,
+					"waitShell",
+				);
+				expect(exitCode).toBe(0);
+				const deadline = Date.now() + 30_000;
+				while (
+					Date.now() < deadline &&
+					!shellOutput.join("").includes("shell-roundtrip-42")
+				) {
+					await new Promise((resolve) => setTimeout(resolve, 250));
+				}
+				expect(shellOutput.join("")).toContain("shell-roundtrip-42");
+			} finally {
+				unsubscribe();
+			}
 		} finally {
 			await conn.dispose();
 		}

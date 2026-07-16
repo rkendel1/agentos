@@ -4,6 +4,8 @@
 // ── Software ──────────────────────────────────────────────────────────
 export interface SoftwareBundle {
 	name: string;
+	/** Package basename ("coreutils", "claude-code") — keys the logo lookup. */
+	slug: string;
 	version: string;
 	source: "rivet-dev" | "user";
 	binaries: string[]; // command names the package ships (from SoftwareInfo.commands)
@@ -29,6 +31,74 @@ export interface ProcessInfo {
 	/** Epoch milliseconds when the process was spawned. */
 	startedAt: number;
 }
+/** Raw `allProcesses`/`processTree` node fields — the full kernel process
+ * table (every process, not just SDK-spawned). Mirrors the Rust wire shape;
+ * `startTime`/`exitTime` are epoch milliseconds. */
+export interface KernelProcessInfo {
+	pid: number;
+	ppid: number;
+	pgid: number;
+	sid: number;
+	driver: string;
+	command: string;
+	args: string[];
+	cwd: string;
+	status: "running" | "exited";
+	exitCode: number | null;
+	startTime: number;
+	exitTime: number | null;
+}
+/** Raw `processTree` node: kernel info + children. */
+export interface ProcessTreeNode extends KernelProcessInfo {
+	children: ProcessTreeNode[];
+}
+/** Live `processOutput` broadcast payload mirror (Rust owns broadcasts).
+ * `data` arrives Uint8Array-shaped but encoding-dependent — normalize with
+ * `decodeActionBytes`. Only SDK-`spawn`ed pids have output pumps. */
+export interface ProcessOutputPayload {
+	pid: number;
+	stream: "stdout" | "stderr";
+	data: unknown;
+}
+/** Live `processExit` broadcast payload mirror. */
+export interface ProcessExitPayload {
+	pid: number;
+	exitCode: number;
+}
+
+// ── Shell / terminal ──────────────────────────────────────────────────
+/** Live `shellData`/`shellStderr` broadcast payload mirror. `data` is
+ * Uint8Array-shaped but encoding-dependent — normalize with
+ * `decodeActionBytes`. */
+export interface ShellDataPayload {
+	shellId: string;
+	data: unknown;
+}
+/** Live `shellExit` broadcast payload mirror. */
+export interface ShellExitPayload {
+	shellId: string;
+	exitCode: number;
+}
+
+/** Mirror of the `agentCrashed` broadcast payload (Rust owns broadcasts). */
+export interface AgentCrashedPayload {
+	sessionId: string;
+	event: {
+		agentType?: string;
+		exitCode?: number | null;
+		restart?: string;
+		restartCount?: number;
+	};
+}
+
+/** Raw `createSignedPreviewUrl` result. `path` is relative to the gateway
+ * origin serving this iframe. */
+export interface SignedPreviewUrl {
+	path: string;
+	token: string;
+	port: number;
+	expiresAt: number;
+}
 
 // ── Filesystem ────────────────────────────────────────────────────────
 /** Raw `readdirRecursive` entry. */
@@ -45,6 +115,8 @@ export interface FsEntry {
 	path: string;
 	dir: boolean;
 	size?: number;
+	/** Reported lstat-style (not followed); rendered with a link marker. */
+	symlink?: boolean;
 	/** Virtual/system fs (/proc, /sys, …) — shown but not stat-ed or expanded,
 	 * because touching it wedges the VM sidecar. */
 	virtual?: boolean;
@@ -67,7 +139,11 @@ export interface FileContent {
 	path: string;
 	sizeBytes: number;
 	mtimeMs: number;
-	text: string | null; // null = binary
+	text: string | null; // null = binary or not loaded
+	/** Raw bytes for download / image preview; null when skipped (oversize). */
+	bytes: Uint8Array | null;
+	/** True when the file exceeded the preview limit and was not read. */
+	oversize: boolean;
 }
 
 // ── Mounts ────────────────────────────────────────────────────────────
@@ -86,8 +162,9 @@ export interface PersistedSessionRecord {
 	agentType: string;
 	createdAt: number;
 	/** VM-liveness activity status: "running" = loaded in the VM, "idle" =
-	 * persisted but hibernated (resumable). */
-	status: "running" | "idle";
+	 * persisted but hibernated (resumable). Absent on runtimes whose records
+	 * carry no status — liveness then comes from `listSessions` (lib/source.ts). */
+	status?: "running" | "idle";
 }
 export interface JsonRpcNotification {
 	jsonrpc: "2.0";
@@ -109,9 +186,85 @@ export interface PersistedSessionEvent {
 	createdAt: number;
 }
 /** Mapped, displayable transcript event (defensive; unknown → "raw"). Carries
- * the source `seq` for stable keys/ordering. */
+ * the source `seq` for stable keys/ordering. Tool events keep `toolCallId` so
+ * the render pipeline can merge a call and its status updates into one card. */
 export type TranscriptEvent = { seq: number } & (
 	| { kind: "user" | "assistant" | "thinking"; text: string }
-	| { kind: "tool"; tool: string; status?: string }
+	| {
+			kind: "tool";
+			tool: string;
+			toolCallId?: string;
+			status?: string;
+			input?: unknown;
+			output?: string;
+			locations?: string[];
+	  }
+	| { kind: "plan"; entries: { content: string; status?: string }[] }
+	| { kind: "notice"; text: string }
+	| { kind: "permission"; text: string }
 	| { kind: "raw"; label: string; json: unknown }
+	| { kind: "error"; text: string }
 );
+
+/** Mirror of the `permissionRequest` broadcast payload (Rust owns broadcasts).
+ * The agent's turn blocks on the reply and the runtime auto-rejects after its
+ * permission timeout (~120s). */
+export interface PermissionRequestPayload {
+	sessionId: string;
+	request: {
+		permissionId: string;
+		description?: string;
+		params: Record<string, unknown>;
+	};
+}
+/** Mirror of the `permissionResolved` broadcast payload (Rust owns
+ * broadcasts): a `respondPermission` succeeded, so any other viewer's pending
+ * card for this `sessionId:permissionId` is stale and should drop. */
+export interface PermissionResolvedPayload {
+	sessionId: string;
+	permissionId: string;
+	reply: "once" | "always" | "reject";
+}
+/** Raw `listPendingPermissions` row (observe-only; never boots the VM) — an
+ * unanswered permission request buffered runtime-side so a banner opened
+ * AFTER the `permissionRequest` broadcast can still backfill it. Same
+ * `sessionId:permissionId` identity as the broadcast; `requestedAt` is the
+ * runtime's receipt time (epoch ms), used for the ~120s expiry countdown. */
+export interface PendingPermissionInfo {
+	sessionId: string;
+	permissionId: string;
+	description?: string;
+	params: Record<string, unknown>;
+	requestedAt: number;
+}
+
+// ── Runtime health (`getRuntimeHealth`, observe-only; see lib/source.ts) ──
+export interface RuntimeLimitWarning {
+	ts: number;
+	limit: string;
+	category: string;
+	observed: number;
+	capacity: number;
+	fillPercent: number;
+}
+export interface RuntimeAgentExit {
+	ts: number;
+	sessionId: string;
+	agentType: string;
+	exitCode: number | null;
+	restart: string;
+	restartCount: number;
+}
+export interface RuntimeHealth {
+	booted: boolean;
+	sessions: number | null;
+	sidecar: { state: string; activeVmCount: number } | null;
+	warnings: RuntimeLimitWarning[];
+	agentExits: RuntimeAgentExit[];
+	stderrTail: { ts: number; line: string }[];
+}
+
+/** Live `vmShutdown` broadcast payload mirror (Rust owns broadcasts). */
+export interface VmShutdownPayload {
+	reason?: "sleep" | "destroy" | "error" | string;
+}
