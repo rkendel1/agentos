@@ -36,6 +36,7 @@ const WASI_ERRNO_INVAL = 28;
 const WASI_ERRNO_INTR = 27;
 const WASI_ERRNO_IO = 29;
 const WASI_ERRNO_ISCONN = 30;
+const WASI_ERRNO_ISDIR = 31;
 const WASI_ERRNO_LOOP = 32;
 const WASI_ERRNO_MFILE = 33;
 const WASI_ERRNO_MSGSIZE = 35;
@@ -46,6 +47,7 @@ const WASI_ERRNO_NOENT = 44;
 const WASI_ERRNO_NOEXEC = 45;
 const WASI_ERRNO_HOSTUNREACH = 23;
 const WASI_ERRNO_NOTDIR = 54;
+const WASI_ERRNO_NOTEMPTY = 55;
 const WASI_ERRNO_NOTCONN = 53;
 const WASI_ERRNO_NOTSOCK = 57;
 const WASI_ERRNO_NOTSUP = 58;
@@ -2135,7 +2137,10 @@ function allocateSyntheticFd(minFd = nextSyntheticFd, reservedCapacity = false) 
   }
   const descriptorLimit = Math.min(LINUX_GUEST_FD_LIMIT, rlimitNofileSoft);
   let fd = Math.max(FIRST_SYNTHETIC_FD, numericMinimum);
-  while (fd < descriptorLimit && syntheticFdInUse(fd)) {
+  while (
+    fd < descriptorLimit &&
+    (syntheticFdInUse(fd) || initialMappedGuestFds.has(fd))
+  ) {
     fd += 1;
   }
   if (fd >= descriptorLimit) return null;
@@ -2154,7 +2159,10 @@ function allocateKernelGuestFd(minFd = 3) {
   }
   const descriptorLimit = Math.min(LINUX_GUEST_FD_LIMIT, rlimitNofileSoft);
   let fd = Math.max(3, numericMinimum);
-  while (fd < descriptorLimit && syntheticFdInUse(fd)) {
+  while (
+    fd < descriptorLimit &&
+    (syntheticFdInUse(fd) || initialMappedGuestFds.has(fd))
+  ) {
     fd += 1;
   }
   return fd < descriptorLimit ? fd : null;
@@ -2439,8 +2447,12 @@ function mapSyntheticFsError(error) {
       return WASI_ERRNO_ROFS;
     case 'EEXIST':
       return WASI_ERRNO_EXIST;
+    case 'EISDIR':
+      return WASI_ERRNO_ISDIR;
     case 'ENOENT':
       return WASI_ERRNO_NOENT;
+    case 'ENOTEMPTY':
+      return WASI_ERRNO_NOTEMPTY;
     case 'ENOEXEC':
       return WASI_ERRNO_NOEXEC;
     case 'EINVAL':
@@ -2493,6 +2505,8 @@ function mapHostProcessError(error) {
       return WASI_ERRNO_ILSEQ;
     case 'EISCONN':
       return WASI_ERRNO_ISCONN;
+    case 'EISDIR':
+      return WASI_ERRNO_ISDIR;
     case 'ELOOP':
       return WASI_ERRNO_LOOP;
     case 'ENOENT':
@@ -2501,6 +2515,8 @@ function mapHostProcessError(error) {
       return WASI_ERRNO_NOEXEC;
     case 'ENOTDIR':
       return WASI_ERRNO_NOTDIR;
+    case 'ENOTEMPTY':
+      return WASI_ERRNO_NOTEMPTY;
     case 'ENOTSUP':
       return WASI_ERRNO_NOTSUP;
     case 'EPERM':
@@ -3110,8 +3126,7 @@ function retainSpawnOutputHandle(fd) {
   const handle = lookupFdHandle(numericFd);
   if (
     handle?.kind !== 'guest-file' &&
-    handle?.kind !== 'passthrough' &&
-    handle?.kind !== 'kernel-fd'
+    handle?.kind !== 'passthrough'
   ) {
     return null;
   }
